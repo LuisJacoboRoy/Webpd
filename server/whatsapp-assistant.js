@@ -8,15 +8,18 @@ const HISTORY_LIMIT = 20;
 export function getAssistantEnvironment(env = process.env) {
   const geminiApiKey = env.Gemini_API_Key || env.GEMINI_API_KEY;
   return {
-    supabaseUrl: env.SUPABASEW_SUPABASE_URL || env.SUPABASE_URL,
+    supabaseUrl:
+      env.SUPABASEW_SUPABASE_URL || env.SUPABASE_URL || env.STORAGE_SUPABASE_URL,
     supabaseServiceRoleKey:
-      env.SUPABASEW_SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_KEY,
+      env.SUPABASEW_SUPABASE_SERVICE_ROLE_KEY ||
+      env.SUPABASE_SERVICE_ROLE_KEY ||
+      env.STORAGE_SUPABASE_SERVICE_KEY,
     whatsappAccessToken: env.WHATSAPP_ACCESS_TOKEN,
     whatsappPhoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID,
     aiProvider: geminiApiKey ? 'gemini' : 'openai-compatible',
     aiApiKey: geminiApiKey || env.AI_API_KEY,
     aiModel: geminiApiKey
-      ? env.GEMINI_MODEL || env.AI_MODEL || 'gemini-2.5-flash'
+      ? env.GEMINI_MODEL || 'gemini-2.5-flash'
       : env.AI_MODEL || 'gpt-4o-mini',
     aiApiUrl:
       env.AI_API_URL ||
@@ -71,6 +74,15 @@ async function insertInbound(supabase, conversationId, message) {
   if (error && error.code !== '23505') throw error;
   if (error?.code === '23505') return false;
   return true;
+}
+
+async function removeInbound(supabase, messageId) {
+  const { error } = await supabase
+    .from('whatsapp_messages')
+    .delete()
+    .eq('meta_message_id', messageId)
+    .eq('direction', 'inbound');
+  if (error) throw error;
 }
 
 async function getHistory(supabase, conversationId) {
@@ -220,7 +232,7 @@ async function sendWhatsAppText({ accessToken, phoneNumberId, recipient, text })
 }
 
 async function recordOutbound(supabase, conversationId, metaMessageId, content) {
-  await supabase
+  const { error } = await supabase
     .from('whatsapp_messages')
     .insert({
       conversation_id: conversationId,
@@ -231,6 +243,7 @@ async function recordOutbound(supabase, conversationId, metaMessageId, content) 
       message_type: 'text',
       delivery_state: 'sent',
     });
+  if (error) throw error;
 }
 
 export async function processIncomingText({
@@ -268,25 +281,30 @@ export async function processIncomingText({
   }
 
   const history = await getHistory(supabase, conversation.id);
+  const knowledge = await readKnowledge();
   const inserted = await insertInbound(supabase, conversation.id, message);
   if (!inserted) return { status: 'duplicate' };
   await markSeen(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
-
-  const knowledge = await readKnowledge();
 
   await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
   const naturalDelay = Math.min(2200, 700 + message.text.body.length * 18);
   await delay(naturalDelay);
 
-  const reply = await generateReply({
-    provider: config.aiProvider,
-    apiKey: config.aiApiKey,
-    apiUrl: config.aiApiUrl,
-    model: config.aiModel,
-    knowledge,
-    history,
-    incoming: message.text.body,
-  });
+  let reply;
+  try {
+    reply = await generateReply({
+      provider: config.aiProvider,
+      apiKey: config.aiApiKey,
+      apiUrl: config.aiApiUrl,
+      model: config.aiModel,
+      knowledge,
+      history,
+      incoming: message.text.body,
+    });
+  } catch (error) {
+    await removeInbound(supabase, message.id);
+    throw error;
+  }
 
   const metaMessageId = await sendWhatsAppText({
     accessToken: config.whatsappAccessToken,

@@ -181,6 +181,7 @@ function getQueryValue(req, key) {
 
 export function createWhatsAppWebhookHandler(options = {}) {
   const env = options.env || process.env;
+  const processAssistantMessage = options.processIncomingText || processIncomingText;
   const getSupabaseClient = options.getSupabaseClient || (() => getSupabase({
     url: env.SUPABASEW_SUPABASE_URL || env.SUPABASE_URL || env.STORAGE_SUPABASE_URL,
     serviceRoleKey: env.SUPABASEW_SUPABASE_SERVICE_ROLE_KEY ||
@@ -279,7 +280,7 @@ export function createWhatsAppWebhookHandler(options = {}) {
     for (const record of records) {
       if (record.event_type !== 'message' || record.message_type !== 'text') continue;
       try {
-        await processIncomingText({
+        const result = await processAssistantMessage({
           env,
           getSupabaseClient,
           message: {
@@ -292,6 +293,10 @@ export function createWhatsAppWebhookHandler(options = {}) {
             text: record.content?.text,
           },
         });
+        if (result?.status === 'not_configured') {
+          console.error('WhatsApp assistant is not configured');
+          return sendText(res, 503, 'Assistant is not configured');
+        }
       } catch (error) {
         console.error('WhatsApp assistant processing failed', {
           code: error?.code || 'unknown',

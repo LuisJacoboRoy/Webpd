@@ -54,11 +54,16 @@ function createPostRequest(payload, signatureOverride) {
   return request;
 }
 
-function createHarness({ persistError, env: handlerEnv = env } = {}) {
+function createHarness({
+  persistError,
+  env: handlerEnv = env,
+  assistantResult = { status: 'replied' },
+} = {}) {
   const records = new Map();
   const calls = [];
   const handler = createWhatsAppWebhookHandler({
     env: handlerEnv,
+    processIncomingText: async () => assistantResult,
     getSupabaseClient() {
       return {
         from(table) {
@@ -318,6 +323,25 @@ test('POST reports persistence failures instead of acknowledging the event', asy
 
   assert.equal(res.statusCode, 503);
   assert.equal(res.body, 'Event could not be stored');
+});
+
+test('POST does not acknowledge a text message when the assistant is not configured', async () => {
+  const { handler } = createHarness({ assistantResult: { status: 'not_configured' } });
+  const res = createResponse();
+  const payload = messagePayload({
+    messages: [{
+      id: 'wamid.assistant-not-configured',
+      from: '15551234567',
+      timestamp: '1760000007',
+      type: 'text',
+      text: { body: 'Hola' },
+    }],
+  });
+
+  await handler(createPostRequest(payload), res);
+
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body, 'Assistant is not configured');
 });
 
 test('the function handler returns a successful Vercel-compatible POST response', async () => {

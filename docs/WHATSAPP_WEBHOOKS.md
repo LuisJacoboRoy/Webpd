@@ -8,7 +8,7 @@ La función verifica el callback GET de Meta y valida `X-Hub-Signature-256` con 
 
 La migración `supabase/migrations/20261123153000_whatsapp_webhook_events.sql` crea una tabla separada, habilita RLS y concede acceso solo a `service_role`; no cambia políticas ni tablas existentes. La clave de servicio es necesaria para que la función escriba aun cuando RLS esté habilitado y nunca se envía al navegador.
 
-La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra mensajes entrantes, genera una respuesta con Gemini usando su API nativa, envía texto por WhatsApp Cloud API y actualiza los estados de entrega. Gemini se invoca solo desde la función backend; no se carga en React ni afecta el índice del sitio.
+La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra mensajes entrantes, genera una respuesta con Gemini usando su API nativa, envía texto por WhatsApp Cloud API y actualiza los estados de entrega. Gemini se invoca solo desde la función backend; no se carga en React ni afecta el índice del sitio. Si la generación con Gemini falla, se elimina el registro entrante para que un reintento de Meta pueda procesarlo de nuevo, en vez de descartarlo como duplicado.
 
 ## Archivos creados y modificados
 
@@ -57,7 +57,7 @@ Los duplicados exactos se ignoran por `event_key`; un mensaje y sus cambios de e
 1. Define las variables privadas de WhatsApp, Gemini y Supabase indicadas arriba en `.env.local`.
 2. Ejecuta las pruebas unitarias del webhook y del asistente: `npm run test:webhooks` y `npm run test:whatsapp-assistant`.
 3. Para ejercitar la ruta real de Vercel localmente, usa Vercel CLI y ejecuta `vercel dev` desde la raíz. El endpoint de desarrollo es `http://localhost:3000/api/webhooks/whatsapp`; `vite` por sí solo no ejecuta Vercel Functions.
-4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y multimedia, los estados `sent`, `delivered`, `read` y `failed`, firma inválida, duplicados y fallo de persistencia.
+4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y multimedia, los estados `sent`, `delivered`, `read` y `failed`, firma inválida, duplicados, reintento ante error de Gemini y fallo de persistencia.
 
 Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguido del HMAC hexadecimal de los bytes exactos del archivo JSON, usando `META_APP_SECRET`; no reformatees el JSON después de firmarlo. No registres el secreto en comandos o logs compartidos.
 
@@ -81,6 +81,7 @@ Si el dominio de producción configurado en Vercel es distinto, usa el dominio c
 - **403 en GET:** verifica `hub.mode=subscribe` y que el valor ingresado en Meta coincida con `WHATSAPP_VERIFY_TOKEN`.
 - **401 en POST:** comprueba que `META_APP_SECRET` corresponda a esa app; no uses un payload re-serializado para comparar firmas.
 - **503 en POST:** revisa las variables privadas de Meta/WhatsApp y Supabase, la migración, permisos de `service_role` y conectividad de Supabase.
+- **503 `Assistant is not configured`:** confirma que `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `Gemini_API_Key` (o `GEMINI_API_KEY`) y las variables de Supabase estén disponibles para el proyecto y entorno Production en Vercel.
 - **No contesta:** confirma que `Gemini_API_Key` (o `GEMINI_API_KEY`) está configurada en Vercel Production, que la conversación tiene `automated_status = 'automated'` y revisa los logs de la función.
 - **400 en POST:** el cuerpo firmado no es JSON válido o no cumple la estructura esperada.
 - Revisa los logs de la Vercel Function en **Project → Deployments → Functions/Logs**. La función no imprime el token, firma ni payload recibido.
