@@ -8,7 +8,7 @@ La función verifica el callback GET de Meta y valida `X-Hub-Signature-256` con 
 
 La migración `supabase/migrations/20261123153000_whatsapp_webhook_events.sql` crea una tabla separada, habilita RLS y concede acceso solo a `service_role`; no cambia políticas ni tablas existentes. La clave de servicio es necesaria para que la función escriba aun cuando RLS esté habilitado y nunca se envía al navegador.
 
-La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra los eventos sin copiar el texto privado a `whatsapp_webhook_events`; el contenido de conversación requerido para dar contexto se almacena en `whatsapp_messages`. Los mensajes entrantes se guardan antes de llamar a Gemini y no se borran ante fallos: quedan marcados `failed` para permitir que un reintento de Meta los procese. Los IDs de Meta evitan generar respuestas duplicadas en entregas repetidas.
+La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra los eventos sin copiar el texto privado a `whatsapp_webhook_events`; el contenido de conversación requerido para dar contexto se almacena en `whatsapp_messages`. La reclamación condicional del ID entrante impide el procesamiento concurrente. La respuesta Gemini se guarda como outbound con `reply_to_message_id` antes del envío, y un índice único permite como máximo una respuesta lógica por inbound. Los reintentos por rechazo reutilizan esa respuesta. Un resultado de envío ambiguo queda en revisión y nunca se reenvía automáticamente.
 
 Gemini se invoca solo desde la función backend, con el modelo `GEMINI_MODEL` o `gemini-3.5-flash-lite` por defecto; no se sustituye automáticamente por otro proveedor o modelo. La solicitud usa la API `v1beta/models/{model}:generateContent`. Los registros de observabilidad contienen etapas, estado HTTP, duración, códigos técnicos y correlación; no incluyen tokens, contenido, prompts ni encabezados de autorización.
 
@@ -16,6 +16,7 @@ Gemini se invoca solo desde la función backend, con el modelo `GEMINI_MODEL` o 
 
 - Webhook: `api/webhooks/whatsapp.js` y `api/webhooks/whatsapp.test.js`.
 - Asistente: `server/whatsapp-assistant.js` y `server/whatsapp-assistant.test.js`.
+- Migración aditiva: `supabase/migrations/20261201212100_whatsapp_reply_idempotency.sql`.
 - Configuración/documentación: `.env.example` y esta guía.
 - No se modifican las migraciones, `vercel.json`, componentes, rutas SPA ni scripts SEO/build.
 
@@ -43,7 +44,21 @@ Aplica la migración desde Supabase CLI o ejecuta el SQL de la migración en el 
 
 Aplica también `supabase/migrations/20261124190000_whatsapp_assistant.sql`. Crea `whatsapp_conversations` y `whatsapp_messages`, con RLS activado y acceso administrativo solo para `service_role`. La automatización puede pausarse cambiando `automated_status` a `human` para el número correspondiente y reactivarse con `automated`.
 
-El flujo reutiliza `whatsapp_messages.delivery_state` sin añadir columnas: entrantes pasan por `received`, `processing` y `ai_generated`; respuestas generadas pasan por `ai_generated`, `sent` y los estados posteriores `delivered`, `read` o `failed`. Los fallos de Gemini y Graph dejan el mensaje entrante y el outbound generado, cuando existe, marcados `failed`.
+Antes de publicar una versión que use la relación inbound/outbound, aplica también `supabase/migrations/20261201212100_whatsapp_reply_idempotency.sql`. La migración solo añade la columna nullable `reply_to_message_id` y un índice único parcial; no modifica ni elimina filas existentes. No despliegues el código antes de aplicar esta migración.
+
+El inbound avanza por `received`, `processing`, `ai_generated` y `completed`. Un evento repetido mientras otra ejecución mantiene `processing` no vuelve a procesar y solicita retry HTTP 503; al terminar la ejecución, la entrega repetida se reconoce como duplicada. Los fallos recuperables antes de guardar una respuesta usan `retryable_failed` o `generation_failed`; si el resultado de Gemini no se puede determinar, queda `generation_unknown` para revisión y no se vuelve a llamar automáticamente. El outbound se vincula al inbound por `reply_to_message_id`: `ai_generated` significa persistido pero aún no enviado; `sending` significa que el intento comenzó; `sent` incluye el ID de Meta; `rejected` es un rechazo HTTP que se puede reintentar con el mismo texto; `send_unknown` indica que no se sabe si Meta aceptó el mensaje. Los estados de inbound `send_rejected` y `send_retryable` habilitan el retry de la respuesta guardada. Un HTTP 5xx, timeout, error de red o respuesta 2xx ilegible se trata como ambiguo y requiere reconciliación, nunca como autorización para reenviar.
+
+Las filas preexistentes con estado `failed` no tienen una relación segura con su respuesta outbound histórica. Para no arriesgar una respuesta duplicada, esos reintentos quedan en revisión manual; los demás registros históricos siguen disponibles en el historial. Mientras un mensaje ambiguo requiere revisión, el webhook responde 503 y Meta puede volver a entregarlo; el asistente no repite Gemini ni el POST de envío. Si Meta agota su ventana de reintentos antes de la reconciliación, esta integración no ofrece un endpoint administrativo para reprocesarlo.
+
+### Reconciliación de un envío ambiguo
+
+Busca el inbound por `meta_message_id` y su outbound por `reply_to_message_id`. Revisa el `attemptId` en los logs y confirma el resultado con los registros de entrega de Meta antes de cambiar estados:
+
+- Si Meta aceptó el mensaje y el ID está disponible, conserva ese ID en el outbound, márcalo `sent` y marca el inbound `completed`.
+- Solo si se confirma que Meta no aceptó el envío, marca el outbound `rejected` y el inbound `send_rejected`; una nueva entrega del webhook reutilizará el mismo texto guardado.
+- Si no se puede confirmar ninguno de los resultados, conserva `send_unknown` y no reenvíes.
+
+Los `failed` históricos sin relación y los estados ambiguos no tienen una herramienta de reenvío administrativo en esta integración; la reconciliación debe ser manual y no debe invocar Gemini para el mismo inbound.
 
 Ejemplo para consultar el historial de un remitente:
 
@@ -62,7 +77,7 @@ Los duplicados exactos se ignoran por `event_key`; un mensaje y sus cambios de e
 1. Define las variables privadas de WhatsApp, Gemini y Supabase indicadas arriba en `.env.local`.
 2. Ejecuta las pruebas unitarias del webhook y del asistente: `npm run test:webhooks` y `npm run test:whatsapp-assistant`.
 3. Para ejercitar la ruta real de Vercel localmente, usa Vercel CLI y ejecuta `vercel dev` desde la raíz. El endpoint de desarrollo es `http://localhost:3000/api/webhooks/whatsapp`; `vite` por sí solo no ejecuta Vercel Functions.
-4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y tipos no soportados, los estados `sent`, `delivered`, `read` y `failed`, firma inválida, duplicados, reintento ante error de Gemini, errores de modelo/autenticación/cuota, respuesta vacía, fallo de Graph API y persistencia.
+4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y tipos no soportados, estados de entrega, firma inválida, duplicados secuenciales y concurrentes, reintentos con respuesta persistida, resultado Graph ambiguo, errores estructurados de Meta, errores de modelo/autenticación/cuota y persistencia.
 
 Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguido del HMAC hexadecimal de los bytes exactos del archivo JSON, usando `META_APP_SECRET`; no reformatees el JSON después de firmarlo. No registres el secreto en comandos o logs compartidos.
 
@@ -85,7 +100,9 @@ Si el dominio de producción configurado en Vercel es distinto, usa el dominio c
 
 - **403 en GET:** verifica `hub.mode=subscribe` y que el valor ingresado en Meta coincida con `WHATSAPP_VERIFY_TOKEN`.
 - **401 en POST:** comprueba que `META_APP_SECRET` corresponda a esa app; no uses un payload re-serializado para comparar firmas.
-- **503 en POST:** revisa las variables privadas de Meta/WhatsApp y Supabase, la migración, permisos de `service_role` y conectividad de Supabase.
+- **503 en POST:** revisa las variables privadas de Meta/WhatsApp y Supabase, las migraciones, permisos de `service_role` y conectividad de Supabase.
+- **`GRAPH_SEND_REJECTED`:** revisa el evento `graph_send_rejected`; incluye status, metadatos estructurados de error de Meta, endpoint, `attemptId` e inbound ID. Tokens, Authorization, teléfonos y cuerpo completo del request no se registran.
+- **`GRAPH_SEND_UNKNOWN` / `send_unknown`:** no se reenvía automáticamente. Reconcílialo con Meta antes de cambiar el estado; un timeout puede ocurrir aunque el envío haya sido aceptado.
 - **503 `Assistant is not configured`:** confirma que `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `Gemini_API_Key` (o `GEMINI_API_KEY`) y las variables de Supabase estén disponibles para el proyecto y entorno Production en Vercel.
 - **No contesta:** confirma que `Gemini_API_Key` (o `GEMINI_API_KEY`) está configurada en Vercel Production, que la conversación tiene `automated_status = 'automated'` y revisa los logs de la función.
 - **400 en POST:** el cuerpo firmado no es JSON válido o no cumple la estructura esperada.

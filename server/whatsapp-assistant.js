@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { getSupabase } from './supabase.js';
 
@@ -9,11 +10,13 @@ const GRAPH_TIMEOUT_MS = 15_000;
 const WHATSAPP_MAX_TEXT_LENGTH = 4096;
 
 class AssistantError extends Error {
-  constructor(code, statusCode = null) {
+  constructor(code, statusCode = null, details = {}) {
     super(code);
     this.name = 'AssistantError';
     this.code = code;
     this.statusCode = statusCode;
+    this.sendOutcome = details.sendOutcome || null;
+    this.generationOutcome = details.generationOutcome || null;
   }
 }
 
@@ -94,6 +97,17 @@ async function getMessageByMetaId(supabase, messageId) {
   return data;
 }
 
+async function getReplyForInbound(supabase, messageId) {
+  const { data, error } = await supabase
+    .from('whatsapp_messages')
+    .select('id, meta_message_id, content, delivery_state')
+    .eq('reply_to_message_id', messageId)
+    .eq('direction', 'outbound')
+    .maybeSingle();
+  if (error) throw createAssistantError(error);
+  return data;
+}
+
 async function setInboundState(supabase, messageId, state) {
   const { error } = await supabase
     .from('whatsapp_messages')
@@ -126,12 +140,29 @@ async function persistInbound(supabase, conversationId, message) {
 }
 
 async function claimInbound(supabase, conversationId, message) {
-  const existing = await getMessageByMetaId(supabase, message.id);
+  let existing = await getMessageByMetaId(supabase, message.id);
   if (!existing) {
     const inserted = await persistInbound(supabase, conversationId, message);
-    if (!inserted) return false;
-  } else if (existing.delivery_state !== 'received' && existing.delivery_state !== 'failed') {
-    return false;
+    if (!inserted) existing = await getMessageByMetaId(supabase, message.id);
+    if (!inserted && !existing) return { claimed: false, status: 'duplicate' };
+  }
+  if (existing && ![
+    'received',
+    'retryable_failed',
+    'generation_failed',
+    'send_retryable',
+    'send_rejected',
+  ].includes(existing.delivery_state)) {
+    const status = [
+      'failed',
+      'processing',
+      'generation_unknown',
+      'send_unknown',
+      'ai_generated',
+    ].includes(existing.delivery_state)
+      ? 'review_required'
+      : 'duplicate';
+    return { claimed: false, status, messageState: existing.delivery_state };
   }
 
   const previousState = existing?.delivery_state || 'received';
@@ -144,7 +175,7 @@ async function claimInbound(supabase, conversationId, message) {
     .select('id')
     .maybeSingle();
   if (error) throw createAssistantError(error);
-  return Boolean(data);
+  return { claimed: Boolean(data), status: data ? 'claimed' : 'duplicate' };
 }
 
 async function getHistory(supabase, conversationId, excludedMessageId) {
@@ -160,7 +191,7 @@ async function getHistory(supabase, conversationId, excludedMessageId) {
     .filter(item =>
       item.meta_message_id !== excludedMessageId &&
       (item.direction !== 'outbound' ||
-        !['ai_generated', 'failed'].includes(item.delivery_state))
+        ['sent', 'delivered', 'read'].includes(item.delivery_state))
     )
     .reverse()
     .map(({ role, content }) => ({ role, content }));
@@ -180,12 +211,13 @@ async function setMessageState(supabase, rowId, state, metaMessageId) {
   if (error) throw createAssistantError(error);
 }
 
-async function insertGeneratedReply(supabase, conversationId, content) {
+async function insertGeneratedReply(supabase, conversationId, messageId, content) {
   const { data, error } = await supabase
     .from('whatsapp_messages')
     .insert({
       conversation_id: conversationId,
       meta_message_id: null,
+      reply_to_message_id: messageId,
       direction: 'outbound',
       role: 'assistant',
       content,
@@ -196,6 +228,46 @@ async function insertGeneratedReply(supabase, conversationId, content) {
     .single();
   if (error) throw createAssistantError(error);
   return data;
+}
+
+function redactMetaMessage(message, secrets) {
+  if (typeof message !== 'string') return null;
+  let safeMessage = message;
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret) {
+      safeMessage = safeMessage.split(secret).join('[REDACTED]');
+    }
+  }
+  return safeMessage.replace(/\+?\d[\d\s().-]{6,}\d/g, '[REDACTED_PHONE]');
+}
+
+async function getGraphErrorDetails(response, secrets) {
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return { responseFormat: 'non_json' };
+  }
+
+  const error = payload?.error;
+  return {
+    responseFormat: 'json',
+    metaError: {
+      code: error?.code ?? null,
+      error_subcode: error?.error_subcode ?? null,
+      type: typeof error?.type === 'string' ? error.type : null,
+      message: redactMetaMessage(error?.message, secrets),
+      fbtrace_id: typeof error?.fbtrace_id === 'string' ? error.fbtrace_id : null,
+    },
+  };
+}
+
+function logUnknownGraphResult(correlationId, details) {
+  logEvent('graph_send_result_unknown', correlationId, {
+    incomingMessageId: correlationId,
+    ...details,
+    outcome: 'unknown',
+  }, 'error');
 }
 
 async function markSeen(accessToken, phoneNumberId, messageId) {
@@ -267,7 +339,7 @@ async function generateGeminiReply({ apiKey, model, knowledge, history, incoming
     );
   } catch (error) {
     const code = isTimeoutError(error) ? 'GEMINI_TIMEOUT' : 'GEMINI_API_ERROR';
-    throw new AssistantError(code);
+    throw new AssistantError(code, null, { generationOutcome: 'unknown' });
   }
 
   if (!response.ok) {
@@ -278,21 +350,25 @@ async function generateGeminiReply({ apiKey, model, knowledge, history, incoming
         : response.status === 429
           ? 'GEMINI_QUOTA_EXCEEDED'
           : 'GEMINI_API_ERROR';
-    throw new AssistantError(code, response.status);
+    throw new AssistantError(code, response.status, { generationOutcome: 'retryable' });
   }
 
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new AssistantError('GEMINI_API_ERROR', response.status);
+    throw new AssistantError('GEMINI_API_ERROR', response.status, {
+      generationOutcome: 'unknown',
+    });
   }
   const parts = result?.candidates?.[0]?.content?.parts;
   const content = Array.isArray(parts)
     ? parts.map(part => part?.text).filter(text => typeof text === 'string').join('')
     : '';
   if (!content.trim()) {
-    throw new AssistantError('GEMINI_EMPTY_RESPONSE', response.status);
+    throw new AssistantError('GEMINI_EMPTY_RESPONSE', response.status, {
+      generationOutcome: 'retryable',
+    });
   }
 
   logEvent('gemini_response_received', correlationId, {
@@ -302,13 +378,28 @@ async function generateGeminiReply({ apiKey, model, knowledge, history, incoming
   return content.trim();
 }
 
-async function sendWhatsAppText({ accessToken, phoneNumberId, recipient, text, correlationId }) {
+async function sendWhatsAppText({
+  accessToken,
+  phoneNumberId,
+  recipient,
+  text,
+  correlationId,
+  attemptId,
+}) {
   if (typeof text !== 'string' || !text.trim() || text.length > WHATSAPP_MAX_TEXT_LENGTH) {
     throw new AssistantError('WHATSAPP_INVALID_RESPONSE');
   }
 
   const startedAt = Date.now();
-  logEvent('graph_send_started', correlationId);
+  const attemptStartedAt = new Date().toISOString();
+  const endpoint = 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages';
+  logEvent('graph_send_started', correlationId, {
+    incomingMessageId: correlationId,
+    attemptId,
+    attemptStartedAt,
+    endpoint,
+    method: 'POST',
+  });
   let response;
   try {
     response = await fetch(`https://graph.facebook.com/v23.0/${phoneNumberId}/messages`, {
@@ -327,26 +418,78 @@ async function sendWhatsAppText({ accessToken, phoneNumberId, recipient, text, c
       signal: AbortSignal.timeout(GRAPH_TIMEOUT_MS),
     });
   } catch (error) {
-    throw new AssistantError(
-      isTimeoutError(error) ? 'GRAPH_TIMEOUT' : 'GRAPH_API_ERROR'
-    );
+    const code = isTimeoutError(error) ? 'GRAPH_TIMEOUT' : 'GRAPH_API_ERROR';
+    logUnknownGraphResult(correlationId, {
+      attemptId,
+      attemptStartedAt,
+      endpoint,
+      method: 'POST',
+      httpStatus: null,
+      code,
+    });
+    throw new AssistantError('GRAPH_SEND_UNKNOWN', null, { sendOutcome: 'unknown' });
   }
 
-  if (!response.ok) throw new AssistantError('GRAPH_API_ERROR', response.status);
+  if (!response.ok) {
+    const errorDetails = await getGraphErrorDetails(response, [
+      accessToken,
+      phoneNumberId,
+      recipient,
+    ]);
+    const outcome = response.status >= 500 ? 'unknown' : 'rejected';
+    logEvent(outcome === 'rejected' ? 'graph_send_rejected' : 'graph_send_result_unknown', correlationId, {
+      incomingMessageId: correlationId,
+      attemptId,
+      attemptStartedAt,
+      endpoint,
+      method: 'POST',
+      httpStatus: response.status,
+      outcome,
+      ...errorDetails,
+    }, 'error');
+    throw new AssistantError(
+      outcome === 'rejected' ? 'GRAPH_SEND_REJECTED' : 'GRAPH_SEND_UNKNOWN',
+      response.status,
+      { sendOutcome: outcome }
+    );
+  }
 
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new AssistantError('GRAPH_INVALID_RESPONSE', response.status);
+    logUnknownGraphResult(correlationId, {
+      attemptId,
+      attemptStartedAt,
+      endpoint,
+      method: 'POST',
+      httpStatus: response.status,
+      code: 'GRAPH_INVALID_RESPONSE',
+    });
+    throw new AssistantError('GRAPH_SEND_UNKNOWN', response.status, { sendOutcome: 'unknown' });
   }
   const metaMessageId = result?.messages?.[0]?.id;
   if (typeof metaMessageId !== 'string' || !metaMessageId) {
-    throw new AssistantError('GRAPH_INVALID_RESPONSE', response.status);
+    logUnknownGraphResult(correlationId, {
+      attemptId,
+      attemptStartedAt,
+      endpoint,
+      method: 'POST',
+      httpStatus: response.status,
+      code: 'GRAPH_INVALID_RESPONSE',
+    });
+    throw new AssistantError('GRAPH_SEND_UNKNOWN', response.status, { sendOutcome: 'unknown' });
   }
 
   logEvent('graph_send_accepted', correlationId, {
+    incomingMessageId: correlationId,
+    attemptId,
+    attemptStartedAt,
+    endpoint,
+    method: 'POST',
     httpStatus: response.status,
+    metaMessageId,
+    outcome: 'accepted',
     durationMs: Date.now() - startedAt,
   });
   return metaMessageId;
@@ -386,6 +529,10 @@ export async function processIncomingText({
 
   let inboundClaimed = false;
   let outboundRecord = null;
+  let generationStarted = false;
+  let sendStarted = false;
+  let sendOutcome = null;
+  let acceptedMetaMessageId = null;
   try {
     const conversation = await getConversation(supabase, message.from);
     if (conversation.automated_status !== 'automated') {
@@ -396,8 +543,21 @@ export async function processIncomingText({
       return { status: 'human_control' };
     }
 
-    inboundClaimed = await claimInbound(supabase, conversation.id, message);
-    if (!inboundClaimed) return { status: 'duplicate' };
+    const claim = await claimInbound(supabase, conversation.id, message);
+    if (!claim.claimed) {
+      if (claim.status === 'review_required') {
+        logEvent('assistant_review_required', correlationId, {
+          reason: claim.messageState === 'failed'
+            ? 'LEGACY_FAILED_MESSAGE_WITHOUT_SAFE_RETRY_STATE'
+            : claim.messageState === 'processing'
+              ? 'INBOUND_ALREADY_CLAIMED'
+              : 'INBOUND_STATE_REQUIRES_REVIEW',
+          messageState: claim.messageState,
+        }, 'error');
+      }
+      return { status: claim.status };
+    }
+    inboundClaimed = true;
     logEvent('inbound_persisted', correlationId, { state: 'processing' });
 
     if (
@@ -405,46 +565,82 @@ export async function processIncomingText({
       !config.whatsappPhoneNumberId ||
       !config.geminiApiKey
     ) {
-      await setInboundState(supabase, message.id, 'failed');
+      await setInboundState(supabase, message.id, 'generation_failed');
       logEvent('assistant_failed', correlationId, {
         code: 'ASSISTANT_NOT_CONFIGURED',
       }, 'error');
       return { status: 'not_configured' };
     }
 
-    const history = await getHistory(supabase, conversation.id, message.id);
-    let knowledge;
-    try {
-      knowledge = await readKnowledge();
-    } catch {
-      throw new AssistantError('KNOWLEDGE_READ_ERROR');
+    outboundRecord = await getReplyForInbound(supabase, message.id);
+    let reply;
+    if (outboundRecord) {
+      if (outboundRecord.delivery_state === 'sent') {
+        await setInboundState(supabase, message.id, 'completed');
+        return { status: 'replied', metaMessageId: outboundRecord.meta_message_id };
+      }
+      if (['sending', 'send_unknown'].includes(outboundRecord.delivery_state)) {
+        await setInboundState(supabase, message.id, 'send_unknown');
+        logEvent('assistant_review_required', correlationId, {
+          reason: 'OUTBOUND_SEND_RESULT_UNKNOWN',
+          outboundMessageId: outboundRecord.id,
+        }, 'error');
+        return { status: 'review_required' };
+      }
+      if (!['ai_generated', 'rejected'].includes(outboundRecord.delivery_state)) {
+        await setInboundState(supabase, message.id, 'send_unknown');
+        logEvent('assistant_review_required', correlationId, {
+          reason: 'OUTBOUND_STATE_NOT_RETRYABLE',
+          outboundMessageId: outboundRecord.id,
+        }, 'error');
+        return { status: 'review_required' };
+      }
+      reply = outboundRecord.content;
+    } else {
+      const history = await getHistory(supabase, conversation.id, message.id);
+      let knowledge;
+      try {
+        knowledge = await readKnowledge();
+      } catch {
+        throw new AssistantError('KNOWLEDGE_READ_ERROR');
+      }
+
+      await markSeen(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
+      await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
+      const naturalDelay = Math.min(2200, 700 + message.text.body.length * 18);
+      await delay(naturalDelay);
+
+      generationStarted = true;
+      reply = await generateGeminiReply({
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel,
+        knowledge,
+        history,
+        incoming: message.text.body,
+        correlationId,
+      });
+      outboundRecord = await insertGeneratedReply(supabase, conversation.id, message.id, reply);
+      await setInboundState(supabase, message.id, 'ai_generated');
     }
 
-    await markSeen(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
-    await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
-    const naturalDelay = Math.min(2200, 700 + message.text.body.length * 18);
-    await delay(naturalDelay);
-
-    const reply = await generateGeminiReply({
-      apiKey: config.geminiApiKey,
-      model: config.geminiModel,
-      knowledge,
-      history,
-      incoming: message.text.body,
-      correlationId,
-    });
-    await setInboundState(supabase, message.id, 'ai_generated');
-    outboundRecord = await insertGeneratedReply(supabase, conversation.id, reply);
-
+    const attemptId = randomUUID();
+    await setMessageState(supabase, outboundRecord.id, 'sending');
+    sendStarted = true;
     const metaMessageId = await sendWhatsAppText({
       accessToken: config.whatsappAccessToken,
       phoneNumberId: config.whatsappPhoneNumberId,
       recipient: message.from,
       text: reply,
       correlationId,
+      attemptId,
     });
+    sendOutcome = 'accepted';
+    acceptedMetaMessageId = metaMessageId;
+
     await setMessageState(supabase, outboundRecord.id, 'sent', metaMessageId);
+    await setInboundState(supabase, message.id, 'completed');
     logEvent('outbound_persisted', correlationId, {
+      attemptId,
       metaMessageId,
       state: 'sent',
     });
@@ -452,22 +648,81 @@ export async function processIncomingText({
     return { status: 'replied', metaMessageId };
   } catch (error) {
     const safeError = createAssistantError(error);
-    if (outboundRecord) {
-      try {
-        await setMessageState(supabase, outboundRecord.id, 'failed');
-      } catch {
-        logEvent('assistant_failed', correlationId, {
-          code: 'OUTBOUND_STATE_PERSISTENCE_FAILED',
-        }, 'error');
-      }
-    }
+    sendOutcome = safeError.sendOutcome || sendOutcome;
+
     if (inboundClaimed) {
-      try {
-        await setInboundState(supabase, message.id, 'failed');
-      } catch {
-        logEvent('assistant_failed', correlationId, {
-          code: 'INBOUND_STATE_PERSISTENCE_FAILED',
-        }, 'error');
+      if (outboundRecord && sendOutcome === 'accepted' && acceptedMetaMessageId) {
+        let outboundPersisted = false;
+        try {
+          await setMessageState(supabase, outboundRecord.id, 'sent', acceptedMetaMessageId);
+          outboundPersisted = true;
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'OUTBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+        try {
+          await setInboundState(
+            supabase,
+            message.id,
+            outboundPersisted ? 'completed' : 'send_unknown'
+          );
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'INBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+      } else if (outboundRecord && sendOutcome === 'rejected') {
+        try {
+          await setMessageState(supabase, outboundRecord.id, 'rejected');
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'OUTBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+        try {
+          await setInboundState(supabase, message.id, 'send_rejected');
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'INBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+      } else if (outboundRecord && (sendOutcome === 'unknown' || sendStarted)) {
+        try {
+          await setMessageState(supabase, outboundRecord.id, 'send_unknown');
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'OUTBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+        try {
+          await setInboundState(supabase, message.id, 'send_unknown');
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'INBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+      } else if (outboundRecord) {
+        try {
+          await setInboundState(supabase, message.id, 'send_retryable');
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'INBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
+      } else {
+        const inboundState = generationStarted
+          ? safeError.generationOutcome === 'retryable'
+            ? 'generation_failed'
+            : 'generation_unknown'
+          : 'retryable_failed';
+        try {
+          await setInboundState(supabase, message.id, inboundState);
+        } catch {
+          logEvent('assistant_failed', correlationId, {
+            code: 'INBOUND_STATE_PERSISTENCE_FAILED',
+          }, 'error');
+        }
       }
     }
     logEvent('assistant_failed', correlationId, {

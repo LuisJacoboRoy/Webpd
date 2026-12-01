@@ -114,22 +114,33 @@ function createSupabaseHarness({ automatedStatus = 'automated', existingMessages
               created_at: ++createdAt,
               ...message,
             };
+            const insertRow = () => {
+              const duplicateMetaId = message.meta_message_id &&
+                messages.some(item => item.meta_message_id === message.meta_message_id);
+              const duplicateReply = message.reply_to_message_id &&
+                messages.some(item =>
+                  item.direction === 'outbound' &&
+                  item.reply_to_message_id === message.reply_to_message_id
+                );
+              if (duplicateMetaId || duplicateReply) return false;
+              messages.push(inserted);
+              return true;
+            };
             return {
               select() {
                 return {
                   single: async () => {
-                    messages.push(inserted);
+                    if (!insertRow()) return { data: null, error: { code: '23505' } };
                     return { data: { id: inserted.id }, error: null };
                   },
                 };
               },
               then(resolve, reject) {
                 try {
-                  if (messages.some(item => item.meta_message_id === message.meta_message_id)) {
+                  if (!insertRow()) {
                     resolve({ error: { code: '23505' } });
                     return;
                   }
-                  messages.push(inserted);
                   resolve({ error: null });
                 } catch (error) {
                   reject(error);
@@ -170,7 +181,11 @@ function createSupabaseHarness({ automatedStatus = 'automated', existingMessages
   };
 }
 
-function mockSuccessfulFetch(requests, { graphStatus = 200, geminiResponse } = {}) {
+function mockSuccessfulFetch(requests, {
+  graphStatus = 200,
+  graphResponseBody,
+  geminiResponse,
+} = {}) {
   return async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(init.body) : null;
@@ -183,13 +198,33 @@ function mockSuccessfulFetch(requests, { graphStatus = 200, geminiResponse } = {
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (url.includes('graph.facebook.com') && body?.type === 'text') {
-      if (graphStatus !== 200) return new Response('{}', { status: graphStatus });
+      if (graphStatus !== 200) {
+        return new Response(graphResponseBody || '{}', {
+          status: graphStatus,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({ messages: [{ id: 'wamid.reply-1' }] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
     return new Response('{}', { status: 200 });
+  };
+}
+
+function captureLogs() {
+  const originalInfo = console.info;
+  const originalError = console.error;
+  const records = [];
+  console.info = (...args) => records.push(args);
+  console.error = (...args) => records.push(args);
+  return {
+    records,
+    restore() {
+      console.info = originalInfo;
+      console.error = originalError;
+    },
   };
 }
 
@@ -245,7 +280,7 @@ test('a missing Gemini key still persists the inbound message as failed', async 
 
   assert.equal(result.status, 'not_configured');
   assert.equal(supabase.messages[0].meta_message_id, 'wamid.no-gemini-key');
-  assert.equal(supabase.messages[0].delivery_state, 'failed');
+  assert.equal(supabase.messages[0].delivery_state, 'generation_failed');
 });
 
 test('incoming text uses the configured Gemini model, conversation context and persists the accepted reply', async () => {
@@ -291,10 +326,21 @@ test('incoming text uses the configured Gemini model, conversation context and p
     const graphReply = requests.find(request =>
       request.url.includes('graph.facebook.com') && request.body?.type === 'text'
     );
+    const graphRequests = requests.filter(request =>
+      request.url.includes('graph.facebook.com')
+    );
     const inbound = supabase.messages.find(item => item.meta_message_id === 'wamid.incoming-1');
     const outbound = supabase.messages.find(item => item.meta_message_id === 'wamid.reply-1');
 
     assert.equal(result.status, 'replied');
+    assert.equal(requests.filter(request =>
+      request.url.includes('generativelanguage.googleapis.com')
+    ).length, 1);
+    assert.equal(graphRequests.length, 3);
+    for (const request of graphRequests) {
+      assert.equal(request.body.messaging_product, 'whatsapp');
+      assert.equal(new Headers(request.init.headers).get('content-type'), 'application/json');
+    }
     assert.match(geminiRequest.url, /models\/gemini-3\.5-flash-lite:generateContent$/);
     assert.equal(
       new Headers(geminiRequest.init.headers).get('x-goog-api-key'),
@@ -308,8 +354,9 @@ test('incoming text uses the configured Gemini model, conversation context and p
     assert.match(geminiRequest.body.systemInstruction.parts[0].text, /única fuente comercial autorizada/);
     assert.match(graphReply.url, /\/test-phone-number-id\/messages$/);
     assert.equal(graphReply.body.text.body, 'Atendemos de lunes a sábado.');
-    assert.equal(inbound.delivery_state, 'ai_generated');
+    assert.equal(inbound.delivery_state, 'completed');
     assert.equal(outbound.content, 'Atendemos de lunes a sábado.');
+    assert.equal(outbound.reply_to_message_id, 'wamid.incoming-1');
     assert.equal(outbound.meta_message_id, 'wamid.reply-1');
     assert.equal(outbound.delivery_state, 'sent');
   } finally {
@@ -342,6 +389,44 @@ test('a duplicate Meta message is not generated or sent twice', async () => {
     assert.equal(requests.filter(item => item.url.includes('generativelanguage')).length, 1);
     assert.equal(requests.filter(item => item.body?.type === 'text').length, 1);
     assert.equal(supabase.messages.filter(item => item.direction === 'outbound').length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('concurrent deliveries claim one inbound and generate only one logical reply', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const supabase = createSupabaseHarness();
+  globalThis.fetch = mockSuccessfulFetch(requests);
+
+  try {
+    const results = await Promise.all([
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.concurrent-1'),
+        delay: async () => {},
+      }),
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.concurrent-1'),
+        delay: async () => {},
+      }),
+    ]);
+
+    assert.deepEqual(results.map(result => result.status).sort(), ['replied', 'review_required']);
+    assert.equal(requests.filter(item =>
+      item.url.includes('generativelanguage.googleapis.com')
+    ).length, 1);
+    assert.equal(requests.filter(item =>
+      item.url.includes('graph.facebook.com') && item.body?.type === 'text'
+    ).length, 1);
+    assert.equal(supabase.messages.filter(item =>
+      item.direction === 'outbound' &&
+      item.reply_to_message_id === 'wamid.concurrent-1'
+    ).length, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -383,7 +468,7 @@ test('a failed Gemini request keeps the inbound message and a webhook retry can 
       }),
       error => error.code === 'GEMINI_API_ERROR' && error.statusCode === 503
     );
-    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'failed');
+    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'generation_failed');
 
     const retry = await processIncomingText({
       env,
@@ -424,7 +509,7 @@ for (const [name, status, code] of [
         error => error.code === code && error.statusCode === status
       );
       assert.equal(supabase.messages.filter(item => item.direction === 'inbound').length, 1);
-      assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'failed');
+      assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'generation_failed');
       assert.equal(supabase.messages.some(item => item.direction === 'outbound'), false);
     } finally {
       globalThis.fetch = originalFetch;
@@ -475,13 +560,13 @@ test('a Gemini timeout is reported with a stable code and leaves the inbound mes
       }),
       error => error.code === 'GEMINI_TIMEOUT'
     );
-    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'failed');
+    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'generation_unknown');
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('a Graph API failure persists the generated outbound message and marks it failed', async () => {
+test('a Graph API 5xx persists the reply and marks its send result unknown', async () => {
   const originalFetch = globalThis.fetch;
   const requests = [];
   const supabase = createSupabaseHarness();
@@ -495,16 +580,226 @@ test('a Graph API failure persists the generated outbound message and marks it f
         message: incomingMessage('wamid.graph-error'),
         delay: async () => {},
       }),
-      error => error.code === 'GRAPH_API_ERROR' && error.statusCode === 500
+      error => error.code === 'GRAPH_SEND_UNKNOWN' && error.statusCode === 500
     );
 
     const inbound = supabase.messages.find(item => item.meta_message_id === 'wamid.graph-error');
     const outbound = supabase.messages.find(item => item.direction === 'outbound');
-    assert.equal(inbound.delivery_state, 'failed');
-    assert.equal(outbound.delivery_state, 'failed');
+    assert.equal(inbound.delivery_state, 'send_unknown');
+    assert.equal(outbound.delivery_state, 'send_unknown');
     assert.equal(outbound.content, 'Atendemos de lunes a sábado.');
+    assert.equal(outbound.reply_to_message_id, 'wamid.graph-error');
     assert.equal(outbound.meta_message_id, null);
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a Graph API 400 logs Meta error fields without credentials or full phone numbers', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const supabase = createSupabaseHarness();
+  const logs = captureLogs();
+  globalThis.fetch = mockSuccessfulFetch(requests, {
+    graphStatus: 400,
+    graphResponseBody: JSON.stringify({
+      error: {
+        message: 'Invalid request for +15551234567 with test-whatsapp-token',
+        type: 'OAuthException',
+        code: 100,
+        error_subcode: 33,
+        fbtrace_id: 'trace-123',
+      },
+    }),
+  });
+
+  try {
+    await assert.rejects(
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.graph-400'),
+        delay: async () => {},
+      }),
+      error => error.code === 'GRAPH_SEND_REJECTED' && error.statusCode === 400
+    );
+
+    const record = logs.records
+      .map(args => args[1])
+      .find(entry => entry?.stage === 'graph_send_rejected');
+    assert.equal(record.httpStatus, 400);
+    assert.equal(record.metaError.code, 100);
+    assert.equal(record.metaError.error_subcode, 33);
+    assert.equal(record.metaError.type, 'OAuthException');
+    assert.match(record.metaError.message, /Invalid request/);
+    assert.doesNotMatch(record.metaError.message, /15551234567|test-whatsapp-token/);
+    assert.equal(record.metaError.fbtrace_id, 'trace-123');
+    assert.equal(record.incomingMessageId, 'wamid.graph-400');
+    assert.match(record.attemptId, /^[0-9a-f-]{36}$/);
+    assert.ok(record.attemptStartedAt);
+    assert.equal(record.endpoint, 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages');
+    assert.equal(record.method, 'POST');
+
+    const serializedLogs = JSON.stringify(logs.records);
+    assert.doesNotMatch(serializedLogs, /test-whatsapp-token|test-service-role-key|test-gemini-api-key/);
+    assert.doesNotMatch(serializedLogs, /15551234567/);
+    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'send_rejected');
+    assert.equal(supabase.messages.find(item => item.direction === 'outbound').delivery_state, 'rejected');
+  } finally {
+    logs.restore();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a rejected send retry reuses its persisted Gemini reply and stores Meta message ID', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const supabase = createSupabaseHarness();
+  let graphStatus = 400;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(init.body) : null;
+    requests.push({ url, init, body });
+    if (url.includes('generativelanguage.googleapis.com')) {
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Respuesta guardada.' }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('graph.facebook.com') && body?.type === 'text') {
+      if (graphStatus === 400) {
+        return new Response(JSON.stringify({ error: { code: 100, message: 'Rejected' } }), {
+          status: graphStatus,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ messages: [{ id: 'wamid.retried-reply' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  try {
+    await assert.rejects(
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.reuse-reply'),
+        delay: async () => {},
+      }),
+      error => error.code === 'GRAPH_SEND_REJECTED'
+    );
+    graphStatus = 200;
+
+    const retry = await processIncomingText({
+      env,
+      getSupabaseClient: () => supabase,
+      message: incomingMessage('wamid.reuse-reply'),
+      delay: async () => {},
+    });
+
+    const textRequests = requests.filter(item =>
+      item.url.includes('graph.facebook.com') && item.body?.type === 'text'
+    );
+    const outbound = supabase.messages.find(item => item.direction === 'outbound');
+    const inbound = supabase.messages.find(item => item.direction === 'inbound');
+    assert.equal(retry.status, 'replied');
+    assert.equal(requests.filter(item =>
+      item.url.includes('generativelanguage.googleapis.com')
+    ).length, 1);
+    assert.equal(textRequests.length, 2);
+    assert.deepEqual(textRequests.map(item => item.body.text.body), [
+      'Respuesta guardada.',
+      'Respuesta guardada.',
+    ]);
+    assert.equal(supabase.messages.filter(item => item.direction === 'outbound').length, 1);
+    assert.equal(outbound.meta_message_id, 'wamid.retried-reply');
+    assert.equal(outbound.delivery_state, 'sent');
+    assert.equal(inbound.delivery_state, 'completed');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a timeout after a send attempt is not automatically resent', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const supabase = createSupabaseHarness();
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(init.body) : null;
+    requests.push({ url, init, body });
+    if (url.includes('generativelanguage.googleapis.com')) {
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Respuesta incierta.' }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('graph.facebook.com') && body?.type === 'text') {
+      throw new DOMException('Timed out', 'TimeoutError');
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  try {
+    await assert.rejects(
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.send-timeout'),
+        delay: async () => {},
+      }),
+      error => error.code === 'GRAPH_SEND_UNKNOWN'
+    );
+
+    const retry = await processIncomingText({
+      env,
+      getSupabaseClient: () => supabase,
+      message: incomingMessage('wamid.send-timeout'),
+      delay: async () => {},
+    });
+
+    assert.equal(retry.status, 'review_required');
+    assert.equal(requests.filter(item =>
+      item.url.includes('generativelanguage.googleapis.com')
+    ).length, 1);
+    assert.equal(requests.filter(item =>
+      item.url.includes('graph.facebook.com') && item.body?.type === 'text'
+    ).length, 1);
+    assert.equal(supabase.messages.find(item => item.direction === 'inbound').delivery_state, 'send_unknown');
+    assert.equal(supabase.messages.find(item => item.direction === 'outbound').delivery_state, 'send_unknown');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a non-JSON Meta rejection is logged without reading or exposing the response body', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  const supabase = createSupabaseHarness();
+  const logs = captureLogs();
+  globalThis.fetch = mockSuccessfulFetch(requests, {
+    graphStatus: 400,
+    graphResponseBody: '<html>internal proxy details</html>',
+  });
+
+  try {
+    await assert.rejects(
+      processIncomingText({
+        env,
+        getSupabaseClient: () => supabase,
+        message: incomingMessage('wamid.non-json-error'),
+        delay: async () => {},
+      }),
+      error => error.code === 'GRAPH_SEND_REJECTED' && error.statusCode === 400
+    );
+    const record = logs.records
+      .map(args => args[1])
+      .find(entry => entry?.stage === 'graph_send_rejected');
+    assert.equal(record.responseFormat, 'non_json');
+    assert.equal(JSON.stringify(record).includes('internal proxy details'), false);
+  } finally {
+    logs.restore();
     globalThis.fetch = originalFetch;
   }
 });

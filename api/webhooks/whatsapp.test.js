@@ -346,3 +346,21 @@ test('POST does not acknowledge a text message when the assistant is not configu
   assert.equal(res.statusCode, 503);
   assert.equal(res.body, 'Assistant is not configured');
 });
+
+test('POST requests a retry when assistant state requires reconciliation', async () => {
+  const { handler } = createHarness({ assistantResult: { status: 'review_required' } });
+  const res = createResponse();
+
+  await handler(createPostRequest(messagePayload({
+    messages: [{
+      id: 'wamid.review-required',
+      from: '15551234567',
+      timestamp: '1760000008',
+      type: 'text',
+      text: { body: 'Hola' },
+    }],
+  })), res);
+
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body, 'Assistant processing requires review');
+});
