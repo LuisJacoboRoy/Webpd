@@ -8,13 +8,16 @@ La función verifica el callback GET de Meta y valida `X-Hub-Signature-256` con 
 
 La migración `supabase/migrations/20261123153000_whatsapp_webhook_events.sql` crea una tabla separada, habilita RLS y concede acceso solo a `service_role`; no cambia políticas ni tablas existentes. La clave de servicio es necesaria para que la función escriba aun cuando RLS esté habilitado y nunca se envía al navegador.
 
-La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra mensajes entrantes, genera una respuesta con Gemini usando su API nativa, envía texto por WhatsApp Cloud API y actualiza los estados de entrega. Gemini se invoca solo desde la función backend; no se carga en React ni afecta el índice del sitio. Si la generación con Gemini falla, se elimina el registro entrante para que un reintento de Meta pueda procesarlo de nuevo, en vez de descartarlo como duplicado.
+La integración del asistente combina el documento `docs/DIAMANTE_PINTURAS_LLM.md` con el historial individual almacenado en Supabase. El webhook registra los eventos sin copiar el texto privado a `whatsapp_webhook_events`; el contenido de conversación requerido para dar contexto se almacena en `whatsapp_messages`. Los mensajes entrantes se guardan antes de llamar a Gemini y no se borran ante fallos: quedan marcados `failed` para permitir que un reintento de Meta los procese. Los IDs de Meta evitan generar respuestas duplicadas en entregas repetidas.
 
-## Archivos creados y modificados
+Gemini se invoca solo desde la función backend, con el modelo `GEMINI_MODEL` o `gemini-3.5-flash-lite` por defecto; no se sustituye automáticamente por otro proveedor o modelo. La solicitud usa la API `v1beta/models/{model}:generateContent`. Los registros de observabilidad contienen etapas, estado HTTP, duración, códigos técnicos y correlación; no incluyen tokens, contenido, prompts ni encabezados de autorización.
 
-- Nuevos: `api/webhooks/whatsapp.js`, pruebas `api/webhooks/whatsapp.test.js`, migración SQL y esta guía.
-- Modificados: `api/webhook.js` (alias compatible), `server/supabase.js` (acepta credenciales explícitas), `.env.example` y el script `test:webhooks` de `package.json`.
-- No se modificaron `vercel.json`, `vite.config.ts`, componentes, rutas SPA ni scripts SEO/build.
+## Archivos de la integración
+
+- Webhook: `api/webhooks/whatsapp.js` y `api/webhooks/whatsapp.test.js`.
+- Asistente: `server/whatsapp-assistant.js` y `server/whatsapp-assistant.test.js`.
+- Configuración/documentación: `.env.example` y esta guía.
+- No se modifican las migraciones, `vercel.json`, componentes, rutas SPA ni scripts SEO/build.
 
 ## Variables de entorno
 
@@ -24,21 +27,23 @@ Configura en Vercel, en los entornos que correspondan (Production y Preview). El
 - `META_APP_SECRET`: App Secret de la aplicación de Meta que firma los eventos.
 - `WHATSAPP_ACCESS_TOKEN`: token privado de WhatsApp Cloud API usado exclusivamente por Vercel Functions.
 - `WHATSAPP_PHONE_NUMBER_ID`: identificador del número de teléfono remitente configurado en Meta.
-- `Gemini_API_Key`: clave privada de Google AI Studio para Gemini. También se reconoce `GEMINI_API_KEY`; configura la misma clave en Vercel Production.
-- `GEMINI_MODEL`: opcional. Modelo de Gemini; por defecto `gemini-2.5-flash`.
-- `AI_API_KEY`, `AI_MODEL` y `AI_API_URL`: compatibilidad opcional con el proveedor anterior. Solo se usa cuando no hay una clave Gemini configurada.
+- `Gemini_API_Key`: clave privada de Google AI Studio para Gemini; tiene prioridad si ambas variantes de nombre están configuradas.
+- `GEMINI_API_KEY`: nombre alternativo admitido para la clave Gemini.
+- `GEMINI_MODEL`: opcional; modelo Gemini solicitado. Por defecto `gemini-3.5-flash-lite`.
 - `SUPABASEW_SUPABASE_URL`: URL provisionada por el recurso Supabase conectado a Vercel.
 - `SUPABASEW_SUPABASE_SERVICE_ROLE_KEY`: agrega manualmente la clave `service_role`; el recurso no debe sustituirla por la clave publishable/anon. Es solo para servidor y necesaria para persistir la notificación con RLS habilitado.
 - `SUPABASE_URL` y `SUPABASE_SERVICE_ROLE_KEY`: nombres estándar alternativos.
 - `STORAGE_SUPABASE_URL` y `STORAGE_SUPABASE_SERVICE_KEY`: nombres alternativos admitidos para el recurso de almacenamiento.
 
-No uses prefijos `VITE_` para estas variables. Para desarrollo local, define valores locales en `.env.local` (ignorado por Git); no copies credenciales reales a `.env.example` ni las compartas. En Vercel, los nombres de variables distinguen mayúsculas y minúsculas: usa exactamente `Gemini_API_Key` o `GEMINI_API_KEY`. Si ambas claves de proveedor están configuradas, Gemini tiene prioridad. Si hay más de un nombre de Supabase configurado, el webhook conserva esta prioridad: `SUPABASEW_*`, luego los nombres estándar `SUPABASE_*` y finalmente `STORAGE_SUPABASE_*`. La función recibe las credenciales de Supabase explícitamente y no depende de variables heredadas de otros endpoints.
+No uses prefijos `VITE_` para estas variables. Para desarrollo local, define valores locales en `.env.local` (ignorado por Git); no copies credenciales reales a `.env.example` ni las compartas. En Vercel, los nombres de variables distinguen mayúsculas y minúsculas. Si hay más de un nombre de Supabase configurado, el webhook conserva esta prioridad: `SUPABASEW_*`, luego los nombres estándar `SUPABASE_*` y finalmente `STORAGE_SUPABASE_*`. La función recibe las credenciales de Supabase explícitamente y no depende de variables heredadas de otros endpoints. `gemini-3.5-flash-lite` aparece como modelo estable en la [documentación oficial de modelos de Gemini](https://ai.google.dev/gemini-api/docs/models); el acceso concreto depende del proyecto y la clave configurados.
 
 ## Supabase
 
-Aplica la migración desde Supabase CLI o ejecuta el SQL de la migración en el SQL Editor. La tabla guarda el ID del mensaje, número del remitente y de WhatsApp, ID del número de teléfono de Meta, tipo y contenido disponible, fecha de Meta, estado, payload y fecha de recepción. Para mensajes multimedia se conserva la información disponible en el webhook (por ejemplo, ID del medio, tipo MIME y caption), no el archivo multimedia en sí. Los estados de mensaje tienen filas separadas del mismo ID de mensaje.
+Aplica la migración desde Supabase CLI o ejecuta el SQL de la migración en el SQL Editor. La tabla guarda el ID del mensaje, número del remitente y de WhatsApp, ID del número de teléfono de Meta, tipo, fecha de Meta, estado y fecha de recepción. El campo `payload` contiene únicamente el sobre técnico del webhook, sin cuerpos de mensajes ni datos del medio. El contenido necesario para el contexto de la conversación se conserva en `whatsapp_messages`. Los estados de mensaje tienen filas separadas del mismo ID de mensaje.
 
 Aplica también `supabase/migrations/20261124190000_whatsapp_assistant.sql`. Crea `whatsapp_conversations` y `whatsapp_messages`, con RLS activado y acceso administrativo solo para `service_role`. La automatización puede pausarse cambiando `automated_status` a `human` para el número correspondiente y reactivarse con `automated`.
+
+El flujo reutiliza `whatsapp_messages.delivery_state` sin añadir columnas: entrantes pasan por `received`, `processing` y `ai_generated`; respuestas generadas pasan por `ai_generated`, `sent` y los estados posteriores `delivered`, `read` o `failed`. Los fallos de Gemini y Graph dejan el mensaje entrante y el outbound generado, cuando existe, marcados `failed`.
 
 Ejemplo para consultar el historial de un remitente:
 
@@ -50,14 +55,14 @@ WHERE sender_number = '15551234567'
 ORDER BY meta_timestamp DESC NULLS LAST, received_at DESC;
 ```
 
-Los duplicados exactos se ignoran por `event_key`; un mensaje y sus cambios de estado son eventos distintos. Los eventos genéricos que no contienen mensajes/estados también quedan almacenados con el payload original.
+Los duplicados exactos se ignoran por `event_key`; un mensaje y sus cambios de estado son eventos distintos. Los eventos genéricos que no contienen mensajes/estados también quedan almacenados con el sobre técnico sanitizado.
 
 ## Pruebas locales
 
 1. Define las variables privadas de WhatsApp, Gemini y Supabase indicadas arriba en `.env.local`.
 2. Ejecuta las pruebas unitarias del webhook y del asistente: `npm run test:webhooks` y `npm run test:whatsapp-assistant`.
 3. Para ejercitar la ruta real de Vercel localmente, usa Vercel CLI y ejecuta `vercel dev` desde la raíz. El endpoint de desarrollo es `http://localhost:3000/api/webhooks/whatsapp`; `vite` por sí solo no ejecuta Vercel Functions.
-4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y multimedia, los estados `sent`, `delivered`, `read` y `failed`, firma inválida, duplicados, reintento ante error de Gemini y fallo de persistencia.
+4. Verifica GET con token válido (debe devolver el challenge), GET inválido (403) y POST firmado. Las pruebas automáticas cubren además mensajes de texto y tipos no soportados, los estados `sent`, `delivered`, `read` y `failed`, firma inválida, duplicados, reintento ante error de Gemini, errores de modelo/autenticación/cuota, respuesta vacía, fallo de Graph API y persistencia.
 
 Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguido del HMAC hexadecimal de los bytes exactos del archivo JSON, usando `META_APP_SECRET`; no reformatees el JSON después de firmarlo. No registres el secreto en comandos o logs compartidos.
 

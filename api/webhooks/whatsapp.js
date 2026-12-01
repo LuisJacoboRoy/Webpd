@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { getSupabase } from '../../server/supabase.js';
 import { processIncomingText } from '../../server/whatsapp-assistant.js';
 
@@ -9,6 +9,37 @@ export const config = {
 };
 
 const MAX_BODY_BYTES = 1_000_000;
+const DELIVERY_STATES = new Set(['sent', 'delivered', 'read', 'failed']);
+
+function logEvent(stage, correlationId, fields = {}, level = 'info') {
+  const record = {
+    stage,
+    timestamp: new Date().toISOString(),
+    correlationId,
+    ...fields,
+  };
+  const log = level === 'error' ? console.error : console.info;
+  log('WhatsApp webhook', record);
+}
+
+function safeErrorCode(error, fallback = 'INTERNAL_ERROR') {
+  const code = error?.code || error?.name;
+  return typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)
+    ? code
+    : fallback;
+}
+
+function createSafePayload(payload) {
+  return {
+    object: typeof payload.object === 'string' ? payload.object : null,
+    entry: (Array.isArray(payload.entry) ? payload.entry : []).map(entry => ({
+      id: typeof entry?.id === 'string' ? entry.id : null,
+      changes: (Array.isArray(entry?.changes) ? entry.changes : []).map(change => ({
+        field: typeof change?.field === 'string' ? change.field : null,
+      })),
+    })),
+  };
+}
 
 function getHeader(req, name) {
   const headers = req.headers;
@@ -94,7 +125,7 @@ function normalizeWebhookEvents(payload) {
           content: getMessageContent(message),
           meta_timestamp: parseUnixTimestamp(message.timestamp),
           message_state: null,
-          payload,
+          payload: createSafePayload(payload),
         });
       }
 
@@ -116,10 +147,10 @@ function normalizeWebhookEvents(payload) {
           whatsapp_number: whatsappNumber,
           phone_number_id: phoneNumberId,
           message_type: null,
-          content: status.errors ? { errors: status.errors } : null,
+          content: null,
           meta_timestamp: parseUnixTimestamp(status.timestamp),
           message_state: status.status,
-          payload,
+          payload: createSafePayload(payload),
         });
       }
 
@@ -143,7 +174,7 @@ function normalizeWebhookEvents(payload) {
           content: null,
           meta_timestamp: parseUnixTimestamp(entry.time),
           message_state: null,
-          payload,
+          payload: createSafePayload(payload),
         });
       }
     }
@@ -161,7 +192,7 @@ function normalizeWebhookEvents(payload) {
       content: null,
       meta_timestamp: null,
       message_state: null,
-      payload,
+      payload: createSafePayload(payload),
     });
   }
 
@@ -207,6 +238,9 @@ export function createWhatsAppWebhookHandler(options = {}) {
       res.setHeader('Allow', 'GET, POST');
       return sendText(res, 405, 'Method Not Allowed');
     }
+
+    const requestCorrelationId = randomUUID();
+    logEvent('webhook_received', requestCorrelationId, { method: 'POST' });
 
     const hasSupabaseUrl =
       env.SUPABASEW_SUPABASE_URL || env.SUPABASE_URL || env.STORAGE_SUPABASE_URL;
@@ -257,28 +291,50 @@ export function createWhatsAppWebhookHandler(options = {}) {
 
     try {
       const supabase = getSupabaseClient();
+      const safeRecords = records.map(record => ({ ...record, content: null }));
       const { error } = await supabase
         .from('whatsapp_webhook_events')
-        .upsert(records, { onConflict: 'event_key', ignoreDuplicates: true });
+        .upsert(safeRecords, { onConflict: 'event_key', ignoreDuplicates: true })
+        .select('event_key');
       if (error) throw error;
 
       for (const record of records) {
-        if (record.event_type === 'status' && record.message_id && record.message_state) {
-          await supabase
+        const correlationId = record.message_id || record.event_key;
+        if (
+          record.event_type === 'status' &&
+          record.message_id &&
+          DELIVERY_STATES.has(record.message_state)
+        ) {
+          const { error: statusError } = await supabase
             .from('whatsapp_messages')
             .update({ delivery_state: record.message_state, updated_at: new Date().toISOString() })
             .eq('meta_message_id', record.message_id);
+          if (statusError) throw statusError;
+          logEvent('delivery_status_updated', correlationId, {
+            state: record.message_state,
+          });
         }
       }
     } catch (error) {
-      console.error('WhatsApp webhook persistence failed', {
-        code: error?.code || 'unknown',
-      });
+      logEvent('assistant_failed', requestCorrelationId, {
+        code: safeErrorCode(error, 'SUPABASE_ERROR'),
+        httpStatus: Number.isInteger(error?.status) ? error.status : undefined,
+      }, 'error');
       return sendText(res, 503, 'Event could not be stored');
     }
 
     for (const record of records) {
-      if (record.event_type !== 'message' || record.message_type !== 'text') continue;
+      if (record.event_type !== 'message') continue;
+      const correlationId = record.message_id || record.event_key;
+      const hasTextBody = typeof record.content?.text?.body === 'string';
+      const classification = record.message_type === 'text' && hasTextBody
+        ? 'supported_text'
+        : 'unsupported';
+      logEvent('message_classified', correlationId, {
+        messageType: record.message_type,
+        classification,
+      });
+      if (classification !== 'supported_text') continue;
       try {
         const result = await processAssistantMessage({
           env,
@@ -294,13 +350,16 @@ export function createWhatsAppWebhookHandler(options = {}) {
           },
         });
         if (result?.status === 'not_configured') {
-          console.error('WhatsApp assistant is not configured');
+          logEvent('assistant_failed', correlationId, {
+            code: 'ASSISTANT_NOT_CONFIGURED',
+          }, 'error');
           return sendText(res, 503, 'Assistant is not configured');
         }
       } catch (error) {
-        console.error('WhatsApp assistant processing failed', {
-          code: error?.code || 'unknown',
-        });
+        logEvent('assistant_failed', correlationId, {
+          code: safeErrorCode(error, 'ASSISTANT_PROCESSING_FAILED'),
+          httpStatus: Number.isInteger(error?.statusCode) ? error.statusCode : undefined,
+        }, 'error');
         return sendText(res, 503, 'Event could not be processed');
       }
     }

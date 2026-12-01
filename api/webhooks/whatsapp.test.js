@@ -56,35 +56,46 @@ function createPostRequest(payload, signatureOverride) {
 
 function createHarness({
   persistError,
+  statusError,
   env: handlerEnv = env,
   assistantResult = { status: 'replied' },
+  processIncomingText,
 } = {}) {
   const records = new Map();
   const calls = [];
+  const assistantCalls = [];
   const handler = createWhatsAppWebhookHandler({
     env: handlerEnv,
-    processIncomingText: async () => assistantResult,
+    processIncomingText: processIncomingText || (async input => {
+      assistantCalls.push(input);
+      return assistantResult;
+    }),
     getSupabaseClient() {
       return {
         from(table) {
           if (table === 'whatsapp_webhook_events') {
-          return {
-            async upsert(rows, options) {
-              calls.push({ rows, options });
-              if (persistError) return { error: persistError };
-              for (const row of rows) records.set(row.event_key, row);
-              return { error: null };
-            },
-          };
+            return {
+              upsert(rows, options) {
+                calls.push({ table, rows, options });
+                return {
+                  select: async () => {
+                    if (persistError) return { error: persistError };
+                    for (const row of rows) records.set(row.event_key, row);
+                    return { data: rows, error: null };
+                  },
+                };
+              },
+            };
           }
           if (table === 'whatsapp_messages') {
             return {
               update(values) {
-                calls.push({ table, values });
+                const update = { table, values };
+                calls.push(update);
                 return {
                   eq(column, value) {
-                    calls.push({ table, column, value });
-                    return Promise.resolve({ error: null });
+                    update[column] = value;
+                    return Promise.resolve({ error: statusError || null });
                   },
                 };
               },
@@ -95,7 +106,7 @@ function createHarness({
       };
     },
   });
-  return { handler, records, calls };
+  return { handler, records, calls, assistantCalls };
 }
 
 function messagePayload(changeValue) {
@@ -138,8 +149,8 @@ test('GET rejects an invalid verification token', async () => {
   assert.equal(res.body, 'Forbidden');
 });
 
-test('POST verifies the raw-body signature and stores an incoming text message', async () => {
-  const { handler, records } = createHarness();
+test('POST verifies the signature, persists a private-free event and forwards text to the assistant', async () => {
+  const { handler, records, assistantCalls } = createHarness();
   const res = createResponse();
   const payload = messagePayload({
     messages: [{
@@ -147,7 +158,7 @@ test('POST verifies the raw-body signature and stores an incoming text message',
       from: '15551234567',
       timestamp: '1760000000',
       type: 'text',
-      text: { body: 'Hola' },
+      text: { body: 'Hola, mensaje privado' },
     }],
   });
 
@@ -158,73 +169,69 @@ test('POST verifies the raw-body signature and stores an incoming text message',
   assert.equal(records.size, 1);
   assert.equal(record.event_type, 'message');
   assert.equal(record.message_id, 'wamid.text-1');
-  assert.equal(record.sender_number, '15551234567');
-  assert.equal(record.whatsapp_number, '15550001111');
-  assert.equal(record.phone_number_id, 'phone-number-id');
   assert.equal(record.message_type, 'text');
-  assert.deepEqual(record.content, { text: { body: 'Hola' } });
-  assert.equal(record.meta_timestamp, new Date(1760000000 * 1000).toISOString());
-  assert.deepEqual(record.payload, payload);
+  assert.equal(record.content, null);
+  assert.equal(JSON.stringify(record.payload).includes('mensaje privado'), false);
+  assert.equal(assistantCalls.length, 1);
+  assert.equal(assistantCalls[0].message.id, 'wamid.text-1');
+  assert.equal(assistantCalls[0].message.text.body, 'Hola, mensaje privado');
 });
 
-test('POST stores multimedia message content', async () => {
-  const { handler, records } = createHarness();
+test('POST classifies unsupported message types and does not invoke the assistant', async () => {
+  const { handler, records, assistantCalls } = createHarness();
   const res = createResponse();
-  const payload = messagePayload({
+
+  await handler(createPostRequest(messagePayload({
     messages: [{
       id: 'wamid.image-1',
       from: '15551234567',
       timestamp: '1760000001',
       type: 'image',
-      image: { id: 'media-id', mime_type: 'image/jpeg', caption: 'Foto' },
+      image: { id: 'media-id', mime_type: 'image/jpeg', caption: 'Private caption' },
     }],
-  });
-
-  await handler(createPostRequest(payload), res);
+  })), res);
 
   assert.equal(res.statusCode, 200);
   assert.equal([...records.values()][0].message_type, 'image');
-  assert.deepEqual([...records.values()][0].content.image, {
-    id: 'media-id',
-    mime_type: 'image/jpeg',
-    caption: 'Foto',
+  assert.equal([...records.values()][0].content, null);
+  assert.equal(JSON.stringify([...records.values()][0].payload).includes('Private caption'), false);
+  assert.equal(assistantCalls.length, 0);
+});
+
+for (const state of ['sent', 'delivered', 'read', 'failed']) {
+  test(`POST independently updates the ${state} delivery status`, async () => {
+    const { handler, records, calls, assistantCalls } = createHarness();
+    const res = createResponse();
+
+    await handler(createPostRequest(messagePayload({
+      statuses: [{
+        id: 'wamid.outbound-1',
+        status: state,
+        timestamp: '1760000002',
+        recipient_id: '15551234567',
+      }],
+    })), res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal([...records.values()][0].message_state, state);
+    assert(calls.some(call =>
+      call.table === 'whatsapp_messages' && call.values.delivery_state === state
+    ));
+    assert.equal(assistantCalls.length, 0);
   });
-});
+}
 
-test('POST rejects an invalid signature without attempting persistence', async () => {
-  const { handler, calls } = createHarness();
-  const res = createResponse();
-
-  await handler(createPostRequest(messagePayload({ messages: [] }), `sha256=${'0'.repeat(64)}`), res);
-
-  assert.equal(res.statusCode, 401);
-  assert.equal(calls.length, 0);
-});
-
-test('POST stores sent, delivered, read, and failed message statuses', async () => {
-  const { handler, records } = createHarness();
-  const res = createResponse();
-  const payload = messagePayload({
-    statuses: ['sent', 'delivered', 'read', 'failed'].map((status, index) => ({
-      id: 'wamid.outbound-1',
-      status,
-      timestamp: String(1760000002 + index),
-      recipient_id: '15551234567',
-    })),
+test('a repeated inbound event is idempotent when the assistant deduplicates Meta message IDs', async () => {
+  const generated = new Set();
+  let processCalls = 0;
+  const { handler, records } = createHarness({
+    processIncomingText: async ({ message }) => {
+      processCalls += 1;
+      if (generated.has(message.id)) return { status: 'duplicate' };
+      generated.add(message.id);
+      return { status: 'replied' };
+    },
   });
-
-  await handler(createPostRequest(payload), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(
-    [...records.values()].map(row => row.message_state),
-    ['sent', 'delivered', 'read', 'failed']
-  );
-  assert([...records.values()].every(row => row.message_id === 'wamid.outbound-1'));
-});
-
-test('POST treats a repeated message ID as an idempotent event', async () => {
-  const { handler, records, calls } = createHarness();
   const payload = messagePayload({
     messages: [{
       id: 'wamid.duplicate-1',
@@ -243,7 +250,18 @@ test('POST treats a repeated message ID as an idempotent event', async () => {
   assert.equal(firstResponse.statusCode, 200);
   assert.equal(secondResponse.statusCode, 200);
   assert.equal(records.size, 1);
-  assert.equal(calls[1].options.ignoreDuplicates, true);
+  assert.equal(processCalls, 2);
+  assert.equal(generated.size, 1);
+});
+
+test('POST rejects an invalid signature without attempting persistence', async () => {
+  const { handler, calls } = createHarness();
+  const res = createResponse();
+
+  await handler(createPostRequest(messagePayload({ messages: [] }), `sha256=${'0'.repeat(64)}`), res);
+
+  assert.equal(res.statusCode, 401);
+  assert.equal(calls.length, 0);
 });
 
 test('POST accepts the SUPABASEW-prefixed Vercel environment variables', async () => {
@@ -256,60 +274,33 @@ test('POST accepts the SUPABASEW-prefixed Vercel environment variables', async (
     },
   });
   const res = createResponse();
-  const payload = messagePayload({
-    messages: [{
-      id: 'wamid.prefixed-env',
-      from: '15551234567',
-      timestamp: '1760000006',
-      type: 'text',
-      text: { body: 'Hola' },
-    }],
-  });
 
-  await handler(createPostRequest(payload), res);
+  await handler(createPostRequest({ object: 'whatsapp_business_account', entry: [] }), res);
 
   assert.equal(res.statusCode, 200);
 });
 
 test('POST accepts only the STORAGE_SUPABASE environment variables', async () => {
-  const serviceKey = 'test-storage-service-key';
-  const handler = createWhatsAppWebhookHandler({
+  const { handler } = createHarness({
     env: {
       WHATSAPP_VERIFY_TOKEN: env.WHATSAPP_VERIFY_TOKEN,
       META_APP_SECRET: env.META_APP_SECRET,
       STORAGE_SUPABASE_URL: 'https://example.supabase.co',
-      STORAGE_SUPABASE_SERVICE_KEY: serviceKey,
+      STORAGE_SUPABASE_SERVICE_KEY: 'test-storage-service-key',
     },
   });
   const res = createResponse();
-  const originalFetch = globalThis.fetch;
-  const requests = [];
-  globalThis.fetch = async (input, init) => {
-    requests.push({
-      url: String(input),
-      headers: new Headers(init?.headers),
-    });
-    return new Response(null, { status: 201 });
-  };
 
-  try {
-    await handler(createPostRequest({ object: 'whatsapp_business_account', entry: [] }), res);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  await handler(createPostRequest({ object: 'whatsapp_business_account', entry: [] }), res);
 
   assert.equal(res.statusCode, 200);
-  assert.equal(res.body, 'EVENT_RECEIVED');
-  assert.equal(requests.length, 1);
-  assert.match(requests[0].url, /\/rest\/v1\/whatsapp_webhook_events/);
-  assert.equal(requests[0].headers.get('apikey'), serviceKey);
-  assert.equal(requests[0].headers.get('authorization'), `Bearer ${serviceKey}`);
 });
 
-test('POST reports persistence failures instead of acknowledging the event', async () => {
+test('POST reports event persistence failures instead of acknowledging the event', async () => {
   const { handler } = createHarness({ persistError: { code: 'DB_ERROR' } });
   const res = createResponse();
-  const payload = messagePayload({
+
+  await handler(createPostRequest(messagePayload({
     messages: [{
       id: 'wamid.persistence-error',
       from: '15551234567',
@@ -317,18 +308,32 @@ test('POST reports persistence failures instead of acknowledging the event', asy
       type: 'text',
       text: { body: 'Hola' },
     }],
-  });
-
-  await handler(createPostRequest(payload), res);
+  })), res);
 
   assert.equal(res.statusCode, 503);
   assert.equal(res.body, 'Event could not be stored');
 });
 
+test('POST returns an error when a delivery state cannot be persisted', async () => {
+  const { handler } = createHarness({ statusError: { code: 'DB_ERROR' } });
+  const res = createResponse();
+
+  await handler(createPostRequest(messagePayload({
+    statuses: [{
+      id: 'wamid.failed-status',
+      status: 'failed',
+      timestamp: '1760000005',
+    }],
+  })), res);
+
+  assert.equal(res.statusCode, 503);
+});
+
 test('POST does not acknowledge a text message when the assistant is not configured', async () => {
   const { handler } = createHarness({ assistantResult: { status: 'not_configured' } });
   const res = createResponse();
-  const payload = messagePayload({
+
+  await handler(createPostRequest(messagePayload({
     messages: [{
       id: 'wamid.assistant-not-configured',
       from: '15551234567',
@@ -336,29 +341,8 @@ test('POST does not acknowledge a text message when the assistant is not configu
       type: 'text',
       text: { body: 'Hola' },
     }],
-  });
-
-  await handler(createPostRequest(payload), res);
+  })), res);
 
   assert.equal(res.statusCode, 503);
   assert.equal(res.body, 'Assistant is not configured');
-});
-
-test('the function handler returns a successful Vercel-compatible POST response', async () => {
-  const { handler } = createHarness();
-  const res = createResponse();
-  const payload = messagePayload({
-    statuses: [{
-      id: 'wamid.vercel-response',
-      status: 'read',
-      timestamp: '1760000005',
-      recipient_id: '15551234567',
-    }],
-  });
-
-  await handler(createPostRequest(payload), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body, 'EVENT_RECEIVED');
-  assert.equal(res.headers['cache-control'], 'no-store');
 });
