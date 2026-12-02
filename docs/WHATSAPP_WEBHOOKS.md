@@ -28,6 +28,7 @@ Configura en Vercel, en los entornos que correspondan (Production y Preview). El
 - `META_APP_SECRET`: App Secret de la aplicación de Meta que firma los eventos.
 - `WHATSAPP_ACCESS_TOKEN`: token privado de WhatsApp Cloud API usado exclusivamente por Vercel Functions.
 - `WHATSAPP_PHONE_NUMBER_ID`: identificador del número de teléfono remitente configurado en Meta.
+- `WHATSAPP_MESSAGING_ACCOUNT_ID`: ID de la Messaging Account correspondiente al número emisor; los envíos requieren esta identificación explícita. Para el proyecto Vercel `pinturas-web`, configura en Vercel Shared el valor de producción `1129795196632856` y habilítalo para Production y Preview.
 - `Gemini_API_Key`: clave privada de Google AI Studio para Gemini; tiene prioridad si ambas variantes de nombre están configuradas.
 - `GEMINI_API_KEY`: nombre alternativo admitido para la clave Gemini.
 - `GEMINI_MODEL`: opcional; modelo Gemini solicitado. Por defecto `gemini-3.5-flash-lite`.
@@ -83,8 +84,8 @@ Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguid
 
 ## Despliegue y configuración de Meta
 
-1. Aplica la migración y configura las variables en Vercel.
-2. Despliega normalmente con el comando de build existente; no es necesario cambiar el framework ni la salida `dist`.
+1. Aplica la migración y configura las variables en Vercel. En particular, agrega `WHATSAPP_MESSAGING_ACCOUNT_ID` a Vercel Shared para `pinturas-web`, con el ID correspondiente al número emisor y habilitada en Production y Preview.
+2. Despliega Production de nuevo después de configurar esta variable. Los envíos no se ejecutan sin un `WHATSAPP_MESSAGING_ACCOUNT_ID` válido.
 3. Confirma la función desplegada con un GET de verificación y un POST de prueba generado desde Meta. En un POST correcto la respuesta es HTTP 200 con `EVENT_RECEIVED`; si falla almacenamiento, responde HTTP 503 para permitir reintentos.
 4. En Meta for Developers, abre la aplicación vinculada a WhatsApp, agrega/configura el producto WhatsApp y su sección **Webhooks**. Ingresa el callback y el mismo valor privado de `WHATSAPP_VERIFY_TOKEN`; Meta debe completar la verificación GET.
 5. Suscribe el objeto de cuenta de WhatsApp Business (`whatsapp_business_account`) al campo `messages`. La suscripción se realiza en Meta y debe corresponder a la cuenta/activos vinculados a la aplicación.
@@ -101,9 +102,9 @@ Si el dominio de producción configurado en Vercel es distinto, usa el dominio c
 - **403 en GET:** verifica `hub.mode=subscribe` y que el valor ingresado en Meta coincida con `WHATSAPP_VERIFY_TOKEN`.
 - **401 en POST:** comprueba que `META_APP_SECRET` corresponda a esa app; no uses un payload re-serializado para comparar firmas.
 - **503 en POST:** revisa las variables privadas de Meta/WhatsApp y Supabase, las migraciones, permisos de `service_role` y conectividad de Supabase.
-- **`GRAPH_SEND_REJECTED`:** revisa el evento `graph_send_rejected`; incluye status, metadatos estructurados de error de Meta, endpoint, `attemptId` e inbound ID. Tokens, Authorization, teléfonos y cuerpo completo del request no se registran.
+- **`GRAPH_SEND_REJECTED`:** revisa el evento `graph_send_rejected`; incluye status, metadatos estructurados de error de Meta, endpoint, `attemptId`, inbound ID, Phone Number ID y Messaging Account ID. Tokens, Authorization, teléfonos y cuerpo completo del request no se registran. Si Meta devuelve `(#10)`, comprueba el acceso del System User a los activos de Meta: la WhatsApp Account que contiene el número y la Messaging Account correspondiente (en producción, `1129795196632856`). Los permisos OAuth (`business_management`, `whatsapp_business_management` y `whatsapp_business_messaging`) no demuestran Full Control ni acceso del usuario a esos activos.
 - **`GRAPH_SEND_UNKNOWN` / `send_unknown`:** no se reenvía automáticamente. Reconcílialo con Meta antes de cambiar el estado; un timeout puede ocurrir aunque el envío haya sido aceptado.
-- **503 `Assistant is not configured`:** confirma que `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `Gemini_API_Key` (o `GEMINI_API_KEY`) y las variables de Supabase estén disponibles para el proyecto y entorno Production en Vercel.
+- **503 `Assistant is not configured`:** confirma que `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, un `WHATSAPP_MESSAGING_ACCOUNT_ID` válido, `Gemini_API_Key` (o `GEMINI_API_KEY`) y las variables de Supabase estén disponibles para el proyecto y entorno Production en Vercel.
 - **No contesta:** confirma que `Gemini_API_Key` (o `GEMINI_API_KEY`) está configurada en Vercel Production, que la conversación tiene `automated_status = 'automated'` y revisa los logs de la función.
 - **400 en POST:** el cuerpo firmado no es JSON válido o no cumple la estructura esperada.
 - Revisa los logs de la Vercel Function en **Project → Deployments → Functions/Logs**. La función no imprime el token, firma ni payload recibido.

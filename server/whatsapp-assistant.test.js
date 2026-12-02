@@ -7,6 +7,7 @@ const env = {
   SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
   WHATSAPP_ACCESS_TOKEN: 'test-whatsapp-token',
   WHATSAPP_PHONE_NUMBER_ID: 'test-phone-number-id',
+  WHATSAPP_MESSAGING_ACCOUNT_ID: '1234567890123456',
   Gemini_API_Key: 'test-gemini-api-key',
 };
 
@@ -255,6 +256,14 @@ test('Gemini key names have deterministic priority and the requested model is de
   }).geminiModel, 'explicit-model');
 });
 
+test('getAssistantEnvironment reads the configured WhatsApp Messaging Account ID', () => {
+  const config = getAssistantEnvironment(env);
+
+  assert.equal(config.whatsappMessagingAccountId, env.WHATSAPP_MESSAGING_ACCOUNT_ID);
+  assert.notEqual(config.whatsappPhoneNumberId, '1454836857714079');
+  assert.notEqual(config.whatsappMessagingAccountId, '1129795196632856');
+});
+
 test('shared STORAGE_SUPABASE credentials and GEMINI_API_KEY configure the assistant', () => {
   const config = getAssistantEnvironment({
     STORAGE_SUPABASE_URL: 'https://storage.example.supabase.co',
@@ -341,6 +350,10 @@ test('incoming text uses the configured Gemini model, conversation context and p
       assert.equal(request.body.messaging_product, 'whatsapp');
       assert.equal(new Headers(request.init.headers).get('content-type'), 'application/json');
     }
+    assert.equal(graphRequests[0].body.status, 'read');
+    assert.equal('messaging_account_id' in graphRequests[0].body, false);
+    assert.equal(graphRequests[1].body.status, 'read');
+    assert.equal('messaging_account_id' in graphRequests[1].body, false);
     assert.match(geminiRequest.url, /models\/gemini-3\.5-flash-lite:generateContent$/);
     assert.equal(
       new Headers(geminiRequest.init.headers).get('x-goog-api-key'),
@@ -352,8 +365,21 @@ test('incoming text uses the configured Gemini model, conversation context and p
       { role: 'user', parts: [{ text: '¿Cuál es su horario?' }] },
     ]);
     assert.match(geminiRequest.body.systemInstruction.parts[0].text, /única fuente comercial autorizada/);
-    assert.match(graphReply.url, /\/test-phone-number-id\/messages$/);
-    assert.equal(graphReply.body.text.body, 'Atendemos de lunes a sábado.');
+    assert.equal(
+      graphReply.url,
+      `https://graph.facebook.com/v23.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`
+    );
+    assert.deepEqual(graphReply.body, {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '15551234567',
+      messaging_account_id: env.WHATSAPP_MESSAGING_ACCOUNT_ID,
+      type: 'text',
+      text: {
+        preview_url: false,
+        body: 'Atendemos de lunes a sábado.',
+      },
+    });
     assert.equal(inbound.delivery_state, 'completed');
     assert.equal(outbound.content, 'Atendemos de lunes a sábado.');
     assert.equal(outbound.reply_to_message_id, 'wamid.incoming-1');
@@ -361,6 +387,33 @@ test('incoming text uses the configured Gemini model, conversation context and p
     assert.equal(outbound.delivery_state, 'sent');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('a missing or invalid Messaging Account ID prevents all Graph API requests', async () => {
+  for (const messagingAccountId of [undefined, 'not-a-numeric-id']) {
+    const originalFetch = globalThis.fetch;
+    const requests = [];
+    const supabase = createSupabaseHarness();
+    globalThis.fetch = async (input, init) => {
+      requests.push({ url: String(input), init });
+      return new Response('{}', { status: 200 });
+    };
+
+    try {
+      const result = await processIncomingText({
+        env: { ...env, WHATSAPP_MESSAGING_ACCOUNT_ID: messagingAccountId },
+        getSupabaseClient: () => supabase,
+        message: incomingMessage(`wamid.missing-messaging-account-${String(messagingAccountId)}`),
+        delay: async () => {},
+      });
+
+      assert.equal(result.status, 'not_configured');
+      assert.equal(requests.some(request => request.url.includes('graph.facebook.com')), false);
+      assert.equal(supabase.messages.some(item => item.direction === 'outbound'), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   }
 });
 
@@ -635,6 +688,8 @@ test('a Graph API 400 logs Meta error fields without credentials or full phone n
     assert.doesNotMatch(record.metaError.message, /15551234567|test-whatsapp-token/);
     assert.equal(record.metaError.fbtrace_id, 'trace-123');
     assert.equal(record.incomingMessageId, 'wamid.graph-400');
+    assert.equal(record.phoneNumberId, env.WHATSAPP_PHONE_NUMBER_ID);
+    assert.equal(record.messagingAccountId, env.WHATSAPP_MESSAGING_ACCOUNT_ID);
     assert.match(record.attemptId, /^[0-9a-f-]{36}$/);
     assert.ok(record.attemptStartedAt);
     assert.equal(record.endpoint, 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages');

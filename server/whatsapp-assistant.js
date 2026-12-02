@@ -60,6 +60,7 @@ export function getAssistantEnvironment(env = process.env) {
       env.STORAGE_SUPABASE_SERVICE_KEY,
     whatsappAccessToken: env.WHATSAPP_ACCESS_TOKEN,
     whatsappPhoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID,
+    whatsappMessagingAccountId: env.WHATSAPP_MESSAGING_ACCOUNT_ID,
     geminiApiKey: env.Gemini_API_Key || env.GEMINI_API_KEY,
     geminiModel: env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
   };
@@ -381,6 +382,7 @@ async function generateGeminiReply({ apiKey, model, knowledge, history, incoming
 async function sendWhatsAppText({
   accessToken,
   phoneNumberId,
+  messagingAccountId,
   recipient,
   text,
   correlationId,
@@ -393,10 +395,12 @@ async function sendWhatsAppText({
   const startedAt = Date.now();
   const attemptStartedAt = new Date().toISOString();
   const endpoint = 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages';
+  const diagnosticFields = { phoneNumberId, messagingAccountId };
   logEvent('graph_send_started', correlationId, {
     incomingMessageId: correlationId,
     attemptId,
     attemptStartedAt,
+    ...diagnosticFields,
     endpoint,
     method: 'POST',
   });
@@ -412,6 +416,7 @@ async function sendWhatsAppText({
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to: recipient,
+        messaging_account_id: messagingAccountId,
         type: 'text',
         text: { preview_url: false, body: text },
       }),
@@ -422,6 +427,7 @@ async function sendWhatsAppText({
     logUnknownGraphResult(correlationId, {
       attemptId,
       attemptStartedAt,
+      ...diagnosticFields,
       endpoint,
       method: 'POST',
       httpStatus: null,
@@ -441,6 +447,7 @@ async function sendWhatsAppText({
       incomingMessageId: correlationId,
       attemptId,
       attemptStartedAt,
+      ...diagnosticFields,
       endpoint,
       method: 'POST',
       httpStatus: response.status,
@@ -461,6 +468,7 @@ async function sendWhatsAppText({
     logUnknownGraphResult(correlationId, {
       attemptId,
       attemptStartedAt,
+      ...diagnosticFields,
       endpoint,
       method: 'POST',
       httpStatus: response.status,
@@ -473,6 +481,7 @@ async function sendWhatsAppText({
     logUnknownGraphResult(correlationId, {
       attemptId,
       attemptStartedAt,
+      ...diagnosticFields,
       endpoint,
       method: 'POST',
       httpStatus: response.status,
@@ -485,6 +494,7 @@ async function sendWhatsAppText({
     incomingMessageId: correlationId,
     attemptId,
     attemptStartedAt,
+    ...diagnosticFields,
     endpoint,
     method: 'POST',
     httpStatus: response.status,
@@ -563,6 +573,8 @@ export async function processIncomingText({
     if (
       !config.whatsappAccessToken ||
       !config.whatsappPhoneNumberId ||
+      typeof config.whatsappMessagingAccountId !== 'string' ||
+      !/^\d+$/.test(config.whatsappMessagingAccountId) ||
       !config.geminiApiKey
     ) {
       await setInboundState(supabase, message.id, 'generation_failed');
@@ -629,6 +641,7 @@ export async function processIncomingText({
     const metaMessageId = await sendWhatsAppText({
       accessToken: config.whatsappAccessToken,
       phoneNumberId: config.whatsappPhoneNumberId,
+      messagingAccountId: config.whatsappMessagingAccountId,
       recipient: message.from,
       text: reply,
       correlationId,
