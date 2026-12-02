@@ -7,18 +7,20 @@ const generateBusinessLocationEntity = (
   location: BusinessLocation,
   domain = BUSINESS_INFO.url
 ) => ({
-  '@type': 'LocalBusiness',
+  '@type': 'Store',
   '@id': `${domain}/#business-${location.id}`,
-  name: location.name,
-  description: `${BUSINESS_INFO.name} en ${location.searchArea}.`,
+  name: `${BUSINESS_INFO.name} - ${location.name}`,
+  description: `${BUSINESS_INFO.description} Sucursal en ${location.searchArea}.`,
   url: `${domain}${businessLocationPath(location.id)}`,
   hasMap: location.mapLink,
   image: BUSINESS_INFO.logo,
   brand: {
     '@type': 'Brand',
-    '@id': `${domain}/#brand`,
-    name: 'Diamante Pinturas'
+    '@id': `${BUSINESS_INFO.brandUrl}/#brand`,
+    name: BUSINESS_INFO.brandName,
+    url: BUSINESS_INFO.brandUrl
   },
+  parentOrganization: { '@id': `${domain}/#organization` },
   telephone: location.phone,
   address: {
     '@type': 'PostalAddress',

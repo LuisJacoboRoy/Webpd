@@ -42,8 +42,10 @@ export const BUSINESS_LOCATIONS = [
 
 // Información principal del negocio
 export const BUSINESS_INFO = {
-  name: 'Pinturas Diamante',
-  description: 'Soluciones de pintura de alta gama para automotriz, maderas y decorativo',
+  name: 'Pinturas Diamante Oaxaca',
+  description: 'Distribuidor autorizado independiente (franquicia) de la marca Diamante Pinturas en Oaxaca, con soluciones para los sectores automotriz, maderas y decorativo.',
+  brandName: 'Diamante Pinturas',
+  brandUrl: 'https://diamantepinturas.com.mx',
   url: 'https://pinturasdiamante.com',
   logo: 'https://pinturasdiamante.com/img/catalog/LOGO-WEB-DIAMANTE-PNG.png',
   email: 'info@pinturasdiamante.com',

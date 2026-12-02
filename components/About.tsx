@@ -48,10 +48,17 @@ const AboutComponent: React.FC = () => {
   const localBusinessSchema = useMemo(() => ({
     '@context': 'https://schema.org',
     '@type': 'Organization',
+    '@id': `${BUSINESS_INFO.url}/#organization`,
     'name': BUSINESS_INFO.name,
-    'description': 'Empresa mexicana con 30 años de experiencia en soluciones de pintura y recubrimientos',
+    'description': BUSINESS_INFO.description,
     'url': BUSINESS_INFO.url,
     'logo': BUSINESS_INFO.logo,
+    'brand': {
+      '@type': 'Brand',
+      '@id': `${BUSINESS_INFO.brandUrl}/#brand`,
+      'name': BUSINESS_INFO.brandName,
+      'url': BUSINESS_INFO.brandUrl
+    },
     'foundingDate': '1996',
     'areaServed': regions,
     'sameAs': BUSINESS_INFO.sameAs,

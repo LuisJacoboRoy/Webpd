@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CATEGORIES, PRODUCTS, SUB_CATEGORIES } from '../data/products.ts';
-import { BUSINESS_LOCATIONS } from '../data/seo.ts';
+import { BUSINESS_INFO, BUSINESS_LOCATIONS } from '../data/seo.ts';
 import IMAGE_LICENSING from '../data/image-licensing.json';
 import { CATALOG_PATH, categoryPath, findProductBySlug, productPath } from '../utils/routes.ts';
 
@@ -92,9 +92,28 @@ for (const route of routes) {
     const schema = JSON.parse(jsonLdScripts[0][1]);
     const graph = schema['@graph'] || [];
     const types = graph.map(item => item['@type']);
+    const organization = graph.find(item =>
+      item['@type'] === 'Organization' && item['@id'] === `${domain}/#organization`
+    );
     if (schema['@context'] !== 'https://schema.org') fail(`${route}: contexto Schema.org ausente`);
     if (!types.includes('Organization') || !types.includes('WebSite')) {
       fail(`${route}: faltan los schemas globales Organization/WebSite`);
+    }
+    if (organization?.name !== BUSINESS_INFO.name ||
+        !organization?.description?.toLowerCase().includes('distribuidor autorizado') ||
+        organization?.brand?.url !== BUSINESS_INFO.brandUrl) {
+      fail(`${route}: falta la identidad del distribuidor autorizado y el enlace a la marca matriz`);
+    }
+    const stores = graph.filter(item => item['@type'] === 'Store');
+    if (stores.length !== BUSINESS_LOCATIONS.length) {
+      fail(`${route}: faltan schemas Store para las sucursales`);
+    }
+    if (stores.some(store =>
+      store.parentOrganization?.['@id'] !== `${domain}/#organization` ||
+      store.brand?.url !== BUSINESS_INFO.brandUrl ||
+      !store.description?.toLowerCase().includes('distribuidor autorizado')
+    )) {
+      fail(`${route}: un Store no está vinculado correctamente con el distribuidor y la marca`);
     }
     if (!containsType(schema, 'Brand') ||
         !JSON.stringify(schema).includes('"name":"Diamante Pinturas"')) {
@@ -153,10 +172,10 @@ for (const route of routes) {
       const location = BUSINESS_LOCATIONS.find(item => item.id === locationId);
       const webPage = graph.find(item => item['@type'] === 'WebPage');
       const business = graph.find(item =>
-        item['@type'] === 'LocalBusiness' && item['@id'] === `${domain}/#business-${locationId}`
+        item['@type'] === 'Store' && item['@id'] === `${domain}/#business-${locationId}`
       );
       if (!location || !webPage || webPage.mainEntity?.['@id'] !== business?.['@id']) {
-        fail(`${route}: falta una WebPage enlazada con su LocalBusiness`);
+        fail(`${route}: falta una WebPage enlazada con su Store`);
       }
       if (!business || business.address?.postalCode !== location?.postalCode ||
           business.address?.addressLocality !== location?.locality ||

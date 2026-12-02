@@ -110,8 +110,9 @@ const SiteContent: React.FC = () => {
     'name': BUSINESS_INFO.name,
     'brand': {
       '@type': 'Brand',
-      '@id': `${BUSINESS_INFO.url}/#brand`,
-      'name': 'Diamante Pinturas'
+      '@id': `${BUSINESS_INFO.brandUrl}/#brand`,
+      'name': BUSINESS_INFO.brandName,
+      'url': BUSINESS_INFO.brandUrl
     },
     'description': BUSINESS_INFO.description,
     'url': `${BUSINESS_INFO.url}/`,

@@ -1,6 +1,7 @@
 import React from 'react';
 import { JsonLd } from './JsonLd';
 import { BUSINESS_INFO, BUSINESS_LOCATIONS, SEO_KEYWORDS, SEO_DESCRIPTIONS } from '../data/seo';
+import { generateBusinessLocationSchemas } from '../utils/localBusinessSchema';
 
 /**
  * SEOSchemaProvider
@@ -30,6 +31,12 @@ export const SEOSchemaProvider: React.FC<SEOSchemaProviderProps> = ({
     name: BUSINESS_INFO.name,
     description: BUSINESS_INFO.description,
     url: BUSINESS_INFO.url,
+    brand: {
+      '@type': 'Brand',
+      '@id': `${BUSINESS_INFO.brandUrl}/#brand`,
+      name: BUSINESS_INFO.brandName,
+      url: BUSINESS_INFO.brandUrl
+    },
     logo: {
       '@type': 'ImageObject',
       url: BUSINESS_INFO.logo,
@@ -57,38 +64,9 @@ export const SEOSchemaProvider: React.FC<SEOSchemaProviderProps> = ({
   };
 
   // Schema de LocalBusiness (para cada ubicación)
-  const localBusinessSchemas = BUSINESS_LOCATIONS.map(location => ({
+  const localBusinessSchemas = generateBusinessLocationSchemas().map(schema => ({
     '@context': 'https://schema.org',
-    '@type': 'LocalBusiness',
-    '@id': `${BUSINESS_INFO.url}/#business-${location.id}`,
-    name: location.name,
-    description: `${BUSINESS_INFO.name} - ${location.name}`,
-    image: BUSINESS_INFO.logo,
-    telephone: location.phone,
-    url: BUSINESS_INFO.url,
-    address: {
-      '@type': 'PostalAddress',
-      streetAddress: location.address,
-      addressLocality: location.city,
-      postalCode: location.postalCode,
-      addressCountry: 'MX'
-    },
-    geo: {
-      '@type': 'GeoCoordinates',
-      latitude: location.latitude,
-      longitude: location.longitude
-    },
-    openingHoursSpecification: {
-      '@type': 'OpeningHoursSpecification',
-      dayOfWeek: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
-      opens: '08:30',
-      closes: '18:30'
-    },
-    areaServed: {
-      '@type': 'City',
-      name: location.city,
-      addressCountry: 'MX'
-    }
+    ...schema
   }));
 
   // Schema de WebSite para búsquedas

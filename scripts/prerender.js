@@ -83,7 +83,12 @@ function getBusinessSchemas() {
     '@type': 'Organization',
     '@id': organizationId,
     name: BUSINESS_INFO.name,
-    brand: { '@type': 'Brand', '@id': `${domain}/#brand`, name: 'Diamante Pinturas' },
+    brand: {
+      '@type': 'Brand',
+      '@id': `${BUSINESS_INFO.brandUrl}/#brand`,
+      name: BUSINESS_INFO.brandName,
+      url: BUSINESS_INFO.brandUrl
+    },
     description: BUSINESS_INFO.description,
     url: pageUrl('/'),
     logo: imageSchema(BUSINESS_INFO.logo, 'Logotipo de Diamante Pinturas', BUSINESS_INFO.description),
