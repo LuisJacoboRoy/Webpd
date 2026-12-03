@@ -93,9 +93,9 @@ Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguid
 
 ### Callback de producción
 
-`https://pinturasdiamante.com/api/webhooks/whatsapp`
+`https://pinturas-web.vercel.app/api/webhooks/whatsapp`
 
-Si el dominio de producción configurado en Vercel es distinto, usa el dominio canónico de ese proyecto en lugar del anterior.
+Usa siempre el dominio .vercel.app para Meta: pinturasdiamante.com solo sirve el sitio estático de GitHub Pages (el CNAME) y no ejecuta las funciones /api de Vercel.
 
 ## Diagnóstico
 
