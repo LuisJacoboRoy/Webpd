@@ -95,6 +95,8 @@ Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguid
 
 `https://pinturas-web.vercel.app/api/webhooks/whatsapp`
 
+Usa siempre el dominio .vercel.app para Meta: pinturasdiamante.com solo sirve el sitio estático de GitHub Pages (el CNAME) y no ejecuta las funciones /api de Vercel.
+
 ## Diagnóstico
 
 - **403 en GET:** verifica `hub.mode=subscribe` y que el valor ingresado en Meta coincida con `WHATSAPP_VERIFY_TOKEN`.
