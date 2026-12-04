@@ -353,20 +353,20 @@ export function createWhatsAppWebhookHandler(options = {}) {
           logEvent('assistant_failed', correlationId, {
             code: 'ASSISTANT_NOT_CONFIGURED',
           }, 'error');
-          return sendText(res, 503, 'Assistant is not configured');
+          return sendText(res, 200, 'EVENT_RECEIVED');
         }
         if (result?.status === 'review_required') {
           logEvent('assistant_review_required', correlationId, {
             code: 'ASSISTANT_REVIEW_REQUIRED',
           }, 'error');
-          return sendText(res, 503, 'Assistant processing requires review');
+          return sendText(res, 200, 'EVENT_RECEIVED');
         }
       } catch (error) {
         logEvent('assistant_failed', correlationId, {
           code: safeErrorCode(error, 'ASSISTANT_PROCESSING_FAILED'),
           httpStatus: Number.isInteger(error?.statusCode) ? error.statusCode : undefined,
         }, 'error');
-        return sendText(res, 503, 'Event could not be processed');
+        return sendText(res, 200, 'EVENT_RECEIVED');
       }
     }
 

@@ -28,7 +28,7 @@ Configura en Vercel, en los entornos que correspondan (Production y Preview). El
 - `META_APP_SECRET`: App Secret de la aplicación de Meta que firma los eventos.
 - `WHATSAPP_ACCESS_TOKEN`: token privado de WhatsApp Cloud API usado exclusivamente por Vercel Functions.
 - `WHATSAPP_PHONE_NUMBER_ID`: identificador del número de teléfono remitente configurado en Meta.
-- `WHATSAPP_MESSAGING_ACCOUNT_ID`: ID de la Messaging Account correspondiente al número emisor; los envíos requieren esta identificación explícita. Para el proyecto Vercel `pinturas-web`, configura en Vercel Shared el valor de producción `1129795196632856` y habilítalo para Production y Preview.
+- `WHATSAPP_MESSAGING_ACCOUNT_ID`: ID de la Messaging Account correspondiente al número emisor. Meta infiere la cuenta de pago del Phone Number ID; no se incluye en el cuerpo de envío de texto.
 - `Gemini_API_Key`: clave privada de Google AI Studio para Gemini; tiene prioridad si ambas variantes de nombre están configuradas.
 - `GEMINI_API_KEY`: nombre alternativo admitido para la clave Gemini.
 - `GEMINI_MODEL`: opcional; modelo Gemini solicitado. Por defecto `gemini-3.5-flash-lite`.
@@ -47,7 +47,7 @@ Aplica también `supabase/migrations/20261124190000_whatsapp_assistant.sql`. Cre
 
 Antes de publicar una versión que use la relación inbound/outbound, aplica también `supabase/migrations/20261201212100_whatsapp_reply_idempotency.sql`. La migración solo añade la columna nullable `reply_to_message_id` y un índice único parcial; no modifica ni elimina filas existentes. No despliegues el código antes de aplicar esta migración.
 
-El inbound avanza por `received`, `processing`, `ai_generated` y `completed`. Un evento repetido mientras otra ejecución mantiene `processing` no vuelve a procesar y solicita retry HTTP 503; al terminar la ejecución, la entrega repetida se reconoce como duplicada. Los fallos recuperables antes de guardar una respuesta usan `retryable_failed` o `generation_failed`; si el resultado de Gemini no se puede determinar, queda `generation_unknown` para revisión y no se vuelve a llamar automáticamente. El outbound se vincula al inbound por `reply_to_message_id`: `ai_generated` significa persistido pero aún no enviado; `sending` significa que el intento comenzó; `sent` incluye el ID de Meta; `rejected` es un rechazo HTTP que se puede reintentar con el mismo texto; `send_unknown` indica que no se sabe si Meta aceptó el mensaje. Los estados de inbound `send_rejected` y `send_retryable` habilitan el retry de la respuesta guardada. Un HTTP 5xx, timeout, error de red o respuesta 2xx ilegible se trata como ambiguo y requiere reconciliación, nunca como autorización para reenviar.
+El inbound avanza por `received`, `processing`, `ai_generated` y `completed`. Un evento repetido mientras otra ejecución mantiene `processing` no vuelve a procesar y devuelve HTTP 200 sin repetir Gemini ni Graph. Los fallos recuperables antes de guardar una respuesta usan `retryable_failed` o `generation_failed`; si el resultado de Gemini no se puede determinar, queda `generation_unknown` para revisión y no se vuelve a llamar automáticamente. El outbound se vincula al inbound por `reply_to_message_id`: `ai_generated` significa persistido pero aún no enviado; `sending` significa que el intento comenzó; `sent` incluye el ID de Meta; `rejected` es un rechazo HTTP final registrado como `send_rejected`; `send_unknown` indica que no se sabe si Meta aceptó el mensaje. Un HTTP 5xx, timeout, error de red o respuesta 2xx ilegible se trata como ambiguo y requiere reconciliación, nunca como autorización para reenviar.
 
 Las filas preexistentes con estado `failed` no tienen una relación segura con su respuesta outbound histórica. Para no arriesgar una respuesta duplicada, esos reintentos quedan en revisión manual; los demás registros históricos siguen disponibles en el historial. Mientras un mensaje ambiguo requiere revisión, el webhook responde 503 y Meta puede volver a entregarlo; el asistente no repite Gemini ni el POST de envío. Si Meta agota su ventana de reintentos antes de la reconciliación, esta integración no ofrece un endpoint administrativo para reprocesarlo.
 
@@ -84,8 +84,8 @@ Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguid
 
 ## Despliegue y configuración de Meta
 
-1. Aplica la migración y configura las variables en Vercel. En particular, agrega `WHATSAPP_MESSAGING_ACCOUNT_ID` a Vercel Shared para `pinturas-web`, con el ID correspondiente al número emisor y habilitada en Production y Preview.
-2. Despliega Production de nuevo después de configurar esta variable. Los envíos no se ejecutan sin un `WHATSAPP_MESSAGING_ACCOUNT_ID` válido.
+1. Aplica las tres migraciones y configura las variables en Vercel. `WHATSAPP_MESSAGING_ACCOUNT_ID` puede estar configurada para diagnóstico, pero el cuerpo oficial de envío no incluye ese campo.
+2. Despliega Production después de actualizar `WHATSAPP_ACCESS_TOKEN` con el token nuevo, confirmar permisos y pagar cualquier saldo pendiente.
 3. Confirma la función desplegada con un GET de verificación y un POST de prueba generado desde Meta. En un POST correcto la respuesta es HTTP 200 con `EVENT_RECEIVED`; si falla almacenamiento, responde HTTP 503 para permitir reintentos.
 4. En Meta for Developers, abre la aplicación vinculada a WhatsApp, agrega/configura el producto WhatsApp y su sección **Webhooks**. Ingresa el callback y el mismo valor privado de `WHATSAPP_VERIFY_TOKEN`; Meta debe completar la verificación GET.
 5. Suscribe el objeto de cuenta de WhatsApp Business (`whatsapp_business_account`) al campo `messages`. La suscripción se realiza en Meta y debe corresponder a la cuenta/activos vinculados a la aplicación.
@@ -93,9 +93,7 @@ Para una prueba manual POST, calcula `X-Hub-Signature-256` como `sha256=` seguid
 
 ### Callback de producción
 
-`https://pinturasdiamante.com/api/webhooks/whatsapp`
-
-Si el dominio de producción configurado en Vercel es distinto, usa el dominio canónico de ese proyecto en lugar del anterior.
+`https://pinturas-web.vercel.app/api/webhooks/whatsapp`
 
 ## Diagnóstico
 

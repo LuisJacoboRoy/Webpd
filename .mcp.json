@@ -1,4 +1,11 @@
 {
   "mcpServers": {
+    "vercel": {
+      "url": "https://mcp.vercel.com"
+    },
+    "MCP-Verel": {
+      "url": "mcp.linear.app/linear",
+      "type": "http"
+    }
   }
 }

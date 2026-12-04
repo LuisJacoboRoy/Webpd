@@ -152,7 +152,6 @@ async function claimInbound(supabase, conversationId, message) {
     'retryable_failed',
     'generation_failed',
     'send_retryable',
-    'send_rejected',
   ].includes(existing.delivery_state)) {
     const status = [
       'failed',
@@ -272,7 +271,7 @@ function logUnknownGraphResult(correlationId, details) {
 }
 
 async function markSeen(accessToken, phoneNumberId, messageId) {
-  await fetch(`https://graph.facebook.com/v23.0/${phoneNumberId}/messages`, {
+  await fetch(`https://graph.facebook.com/v27.0/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -288,7 +287,7 @@ async function markSeen(accessToken, phoneNumberId, messageId) {
 }
 
 async function showTyping(accessToken, phoneNumberId, messageId) {
-  await fetch(`https://graph.facebook.com/v23.0/${phoneNumberId}/messages`, {
+  await fetch(`https://graph.facebook.com/v27.0/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -382,7 +381,6 @@ async function generateGeminiReply({ apiKey, model, knowledge, history, incoming
 async function sendWhatsAppText({
   accessToken,
   phoneNumberId,
-  messagingAccountId,
   recipient,
   text,
   correlationId,
@@ -394,8 +392,8 @@ async function sendWhatsAppText({
 
   const startedAt = Date.now();
   const attemptStartedAt = new Date().toISOString();
-  const endpoint = 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages';
-  const diagnosticFields = { phoneNumberId, messagingAccountId };
+  const endpoint = 'https://graph.facebook.com/v27.0/{phoneNumberId}/messages';
+  const diagnosticFields = { phoneNumberId };
   logEvent('graph_send_started', correlationId, {
     incomingMessageId: correlationId,
     attemptId,
@@ -406,7 +404,7 @@ async function sendWhatsAppText({
   });
   let response;
   try {
-    response = await fetch(`https://graph.facebook.com/v23.0/${phoneNumberId}/messages`, {
+    response = await fetch(`https://graph.facebook.com/v27.0/${phoneNumberId}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -416,7 +414,6 @@ async function sendWhatsAppText({
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to: recipient,
-        messaging_account_id: messagingAccountId,
         type: 'text',
         text: { preview_url: false, body: text },
       }),
@@ -573,8 +570,6 @@ export async function processIncomingText({
     if (
       !config.whatsappAccessToken ||
       !config.whatsappPhoneNumberId ||
-      typeof config.whatsappMessagingAccountId !== 'string' ||
-      !/^\d+$/.test(config.whatsappMessagingAccountId) ||
       !config.geminiApiKey
     ) {
       await setInboundState(supabase, message.id, 'generation_failed');
@@ -619,9 +614,6 @@ export async function processIncomingText({
 
       await markSeen(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
       await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
-      const naturalDelay = Math.min(2200, 700 + message.text.body.length * 18);
-      await delay(naturalDelay);
-
       generationStarted = true;
       reply = await generateGeminiReply({
         apiKey: config.geminiApiKey,
@@ -635,13 +627,19 @@ export async function processIncomingText({
       await setInboundState(supabase, message.id, 'ai_generated');
     }
 
+    await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
+    const naturalDelay = Math.min(
+      2200,
+      700 + message.text.body.length * 12 + reply.length * 8
+    );
+    await delay(naturalDelay);
+
     const attemptId = randomUUID();
     await setMessageState(supabase, outboundRecord.id, 'sending');
     sendStarted = true;
     const metaMessageId = await sendWhatsAppText({
       accessToken: config.whatsappAccessToken,
       phoneNumberId: config.whatsappPhoneNumberId,
-      messagingAccountId: config.whatsappMessagingAccountId,
       recipient: message.from,
       text: reply,
       correlationId,

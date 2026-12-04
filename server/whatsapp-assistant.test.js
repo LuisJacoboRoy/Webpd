@@ -345,7 +345,7 @@ test('incoming text uses the configured Gemini model, conversation context and p
     assert.equal(requests.filter(request =>
       request.url.includes('generativelanguage.googleapis.com')
     ).length, 1);
-    assert.equal(graphRequests.length, 3);
+    assert.equal(graphRequests.length, 4);
     for (const request of graphRequests) {
       assert.equal(request.body.messaging_product, 'whatsapp');
       assert.equal(new Headers(request.init.headers).get('content-type'), 'application/json');
@@ -354,6 +354,8 @@ test('incoming text uses the configured Gemini model, conversation context and p
     assert.equal('messaging_account_id' in graphRequests[0].body, false);
     assert.equal(graphRequests[1].body.status, 'read');
     assert.equal('messaging_account_id' in graphRequests[1].body, false);
+    assert.equal(graphRequests[2].body.status, 'read');
+    assert.equal('messaging_account_id' in graphRequests[2].body, false);
     assert.match(geminiRequest.url, /models\/gemini-3\.5-flash-lite:generateContent$/);
     assert.equal(
       new Headers(geminiRequest.init.headers).get('x-goog-api-key'),
@@ -367,13 +369,12 @@ test('incoming text uses the configured Gemini model, conversation context and p
     assert.match(geminiRequest.body.systemInstruction.parts[0].text, /única fuente comercial autorizada/);
     assert.equal(
       graphReply.url,
-      `https://graph.facebook.com/v23.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`
+      `https://graph.facebook.com/v27.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`
     );
     assert.deepEqual(graphReply.body, {
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
       to: '15551234567',
-      messaging_account_id: env.WHATSAPP_MESSAGING_ACCOUNT_ID,
       type: 'text',
       text: {
         preview_url: false,
@@ -390,15 +391,12 @@ test('incoming text uses the configured Gemini model, conversation context and p
   }
 });
 
-test('a missing or invalid Messaging Account ID prevents all Graph API requests', async () => {
+test('a Messaging Account ID is not sent or required in the Graph API text body', async () => {
   for (const messagingAccountId of [undefined, 'not-a-numeric-id']) {
     const originalFetch = globalThis.fetch;
     const requests = [];
     const supabase = createSupabaseHarness();
-    globalThis.fetch = async (input, init) => {
-      requests.push({ url: String(input), init });
-      return new Response('{}', { status: 200 });
-    };
+    globalThis.fetch = mockSuccessfulFetch(requests);
 
     try {
       const result = await processIncomingText({
@@ -408,9 +406,11 @@ test('a missing or invalid Messaging Account ID prevents all Graph API requests'
         delay: async () => {},
       });
 
-      assert.equal(result.status, 'not_configured');
-      assert.equal(requests.some(request => request.url.includes('graph.facebook.com')), false);
-      assert.equal(supabase.messages.some(item => item.direction === 'outbound'), false);
+      assert.equal(result.status, 'replied');
+      assert.equal(requests.some(request =>
+        request.url.includes('graph.facebook.com') && request.init?.body &&
+        JSON.parse(request.init.body).messaging_account_id !== undefined
+      ), false);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -689,10 +689,9 @@ test('a Graph API 400 logs Meta error fields without credentials or full phone n
     assert.equal(record.metaError.fbtrace_id, 'trace-123');
     assert.equal(record.incomingMessageId, 'wamid.graph-400');
     assert.equal(record.phoneNumberId, env.WHATSAPP_PHONE_NUMBER_ID);
-    assert.equal(record.messagingAccountId, env.WHATSAPP_MESSAGING_ACCOUNT_ID);
     assert.match(record.attemptId, /^[0-9a-f-]{36}$/);
     assert.ok(record.attemptStartedAt);
-    assert.equal(record.endpoint, 'https://graph.facebook.com/v23.0/{phoneNumberId}/messages');
+    assert.equal(record.endpoint, 'https://graph.facebook.com/v27.0/{phoneNumberId}/messages');
     assert.equal(record.method, 'POST');
 
     const serializedLogs = JSON.stringify(logs.records);
@@ -706,7 +705,7 @@ test('a Graph API 400 logs Meta error fields without credentials or full phone n
   }
 });
 
-test('a rejected send retry reuses its persisted Gemini reply and stores Meta message ID', async () => {
+test('a rejected send is not reclaimed or resent by a repeated webhook event', async () => {
   const originalFetch = globalThis.fetch;
   const requests = [];
   const supabase = createSupabaseHarness();
@@ -745,8 +744,6 @@ test('a rejected send retry reuses its persisted Gemini reply and stores Meta me
       }),
       error => error.code === 'GRAPH_SEND_REJECTED'
     );
-    graphStatus = 200;
-
     const retry = await processIncomingText({
       env,
       getSupabaseClient: () => supabase,
@@ -759,19 +756,16 @@ test('a rejected send retry reuses its persisted Gemini reply and stores Meta me
     );
     const outbound = supabase.messages.find(item => item.direction === 'outbound');
     const inbound = supabase.messages.find(item => item.direction === 'inbound');
-    assert.equal(retry.status, 'replied');
+    assert.equal(retry.status, 'duplicate');
     assert.equal(requests.filter(item =>
       item.url.includes('generativelanguage.googleapis.com')
     ).length, 1);
-    assert.equal(textRequests.length, 2);
-    assert.deepEqual(textRequests.map(item => item.body.text.body), [
-      'Respuesta guardada.',
-      'Respuesta guardada.',
-    ]);
+    assert.equal(textRequests.length, 1);
+    assert.equal(textRequests[0].body.text.body, 'Respuesta guardada.');
     assert.equal(supabase.messages.filter(item => item.direction === 'outbound').length, 1);
-    assert.equal(outbound.meta_message_id, 'wamid.retried-reply');
-    assert.equal(outbound.delivery_state, 'sent');
-    assert.equal(inbound.delivery_state, 'completed');
+    assert.equal(outbound.meta_message_id, null);
+    assert.equal(outbound.delivery_state, 'rejected');
+    assert.equal(inbound.delivery_state, 'send_rejected');
   } finally {
     globalThis.fetch = originalFetch;
   }

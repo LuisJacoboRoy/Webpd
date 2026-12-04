@@ -329,7 +329,7 @@ test('POST returns an error when a delivery state cannot be persisted', async ()
   assert.equal(res.statusCode, 503);
 });
 
-test('POST does not acknowledge a text message when the assistant is not configured', async () => {
+test('POST acknowledges and does not retry a text message when the assistant is not configured', async () => {
   const { handler } = createHarness({ assistantResult: { status: 'not_configured' } });
   const res = createResponse();
 
@@ -343,11 +343,11 @@ test('POST does not acknowledge a text message when the assistant is not configu
     }],
   })), res);
 
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.body, 'Assistant is not configured');
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, 'EVENT_RECEIVED');
 });
 
-test('POST requests a retry when assistant state requires reconciliation', async () => {
+test('POST acknowledges without retry when assistant state requires reconciliation', async () => {
   const { handler } = createHarness({ assistantResult: { status: 'review_required' } });
   const res = createResponse();
 
@@ -361,6 +361,6 @@ test('POST requests a retry when assistant state requires reconciliation', async
     }],
   })), res);
 
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.body, 'Assistant processing requires review');
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, 'EVENT_RECEIVED');
 });
