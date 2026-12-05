@@ -80,8 +80,9 @@ function createHarness({
                 return {
                   select: async () => {
                     if (persistError) return { error: persistError };
-                    for (const row of rows) records.set(row.event_key, row);
-                    return { data: rows, error: null };
+                    const inserted = rows.filter(row => !records.has(row.event_key));
+                    for (const row of inserted) records.set(row.event_key, row);
+                    return { data: inserted.map(row => ({ event_key: row.event_key })), error: null };
                   },
                 };
               },
@@ -221,14 +222,11 @@ for (const state of ['sent', 'delivered', 'read', 'failed']) {
   });
 }
 
-test('a repeated inbound event is idempotent when the assistant deduplicates Meta message IDs', async () => {
-  const generated = new Set();
+test('a repeated inbound event is not processed by the assistant more than once', async () => {
   let processCalls = 0;
   const { handler, records } = createHarness({
-    processIncomingText: async ({ message }) => {
+    processIncomingText: async () => {
       processCalls += 1;
-      if (generated.has(message.id)) return { status: 'duplicate' };
-      generated.add(message.id);
       return { status: 'replied' };
     },
   });
@@ -250,8 +248,39 @@ test('a repeated inbound event is idempotent when the assistant deduplicates Met
   assert.equal(firstResponse.statusCode, 200);
   assert.equal(secondResponse.statusCode, 200);
   assert.equal(records.size, 1);
-  assert.equal(processCalls, 2);
-  assert.equal(generated.size, 1);
+  assert.equal(processCalls, 1);
+});
+
+test('POST acknowledges a processing failure after persisting the event and does not retry it', async () => {
+  let processCalls = 0;
+  const { handler, records } = createHarness({
+    processIncomingText: async () => {
+      processCalls += 1;
+      throw Object.assign(new Error('Assistant processing failed'), {
+        code: 'ASSISTANT_PROCESSING_FAILED',
+      });
+    },
+  });
+  const payload = messagePayload({
+    messages: [{
+      id: 'wamid.processing-error',
+      from: '15551234567',
+      timestamp: '1760000009',
+      type: 'text',
+      text: { body: 'Hola' },
+    }],
+  });
+
+  const firstResponse = createResponse();
+  await handler(createPostRequest(payload), firstResponse);
+  const retryResponse = createResponse();
+  await handler(createPostRequest(payload), retryResponse);
+
+  assert.equal(firstResponse.statusCode, 200);
+  assert.equal(firstResponse.body, 'EVENT_RECEIVED');
+  assert.equal(retryResponse.statusCode, 200);
+  assert.equal(records.size, 1);
+  assert.equal(processCalls, 1);
 });
 
 test('POST rejects an invalid signature without attempting persistence', async () => {

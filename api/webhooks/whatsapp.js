@@ -289,14 +289,16 @@ export function createWhatsAppWebhookHandler(options = {}) {
       return sendText(res, 400, 'Invalid webhook event');
     }
 
+    let insertedEventKeys;
     try {
       const supabase = getSupabaseClient();
       const safeRecords = records.map(record => ({ ...record, content: null }));
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('whatsapp_webhook_events')
         .upsert(safeRecords, { onConflict: 'event_key', ignoreDuplicates: true })
         .select('event_key');
       if (error) throw error;
+      insertedEventKeys = new Set((data || []).map(record => record.event_key));
 
       for (const record of records) {
         const correlationId = record.message_id || record.event_key;
@@ -326,6 +328,10 @@ export function createWhatsAppWebhookHandler(options = {}) {
     for (const record of records) {
       if (record.event_type !== 'message') continue;
       const correlationId = record.message_id || record.event_key;
+      if (!insertedEventKeys.has(record.event_key)) {
+        logEvent('duplicate_event_ignored', correlationId);
+        continue;
+      }
       const hasTextBody = typeof record.content?.text?.body === 'string';
       const classification = record.message_type === 'text' && hasTextBody
         ? 'supported_text'
