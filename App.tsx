@@ -148,7 +148,7 @@ const SiteContent: React.FC = () => {
   });
 
   // Panel /whats: pantalla completa, sin Navbar/Footer del sitio público.
-  if (typeof window !== 'undefined' && window.location.pathname === '/whats') {
+  if (typeof window !== 'undefined' && (window.location.pathname === '/whats' || window.location.pathname === '/panel')) {
     return (
       <Suspense fallback={<LoadingComponent />}>
         <WhatsPanel />
