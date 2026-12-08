@@ -9,6 +9,9 @@ const GEMINI_TIMEOUT_MS = 20_000;
 const GRAPH_TIMEOUT_MS = 15_000;
 const WHATSAPP_MAX_TEXT_LENGTH = 4096;
 const CATALOG_IMAGE_BASE_URL = 'https://pinturasdiamante.com/img/catalog/';
+const MULTI_PRODUCT_IMAGE_BASE_URL = 'https://pinturasdiamante.com/img/';
+const MULTI_PRODUCT_IMAGES = ['banner 2.jpg', 'banner 3.jpg'];
+const MULTI_PRODUCT_IMAGE_SET = new Set(MULTI_PRODUCT_IMAGES);
 const MAX_CATALOG_IMAGES_PER_CLIENT = 4;
 const CATALOG_IMAGES = [
   'BASE-DIAMACRIL-WEB.png', 'BASE-DIAMALUXE-WEB.png', 'D50-WEB-300x300.png',
@@ -567,8 +570,9 @@ async function sendWhatsAppText({
 
 
 async function sendWhatsAppImage({ accessToken, phoneNumberId, recipient, filename, caption, correlationId, attemptId }) {
-  if (!CATALOG_IMAGE_SET.has(filename)) throw new AssistantError('WHATSAPP_INVALID_IMAGE');
-  const link = CATALOG_IMAGE_BASE_URL + encodeURIComponent(filename);
+  const isMultiProduct = MULTI_PRODUCT_IMAGE_SET.has(filename);
+  if (!isMultiProduct && !CATALOG_IMAGE_SET.has(filename)) throw new AssistantError('WHATSAPP_INVALID_IMAGE');
+  const link = (isMultiProduct ? MULTI_PRODUCT_IMAGE_BASE_URL : CATALOG_IMAGE_BASE_URL) + encodeURIComponent(filename);
   const startedAt = Date.now();
   const attemptStartedAt = new Date().toISOString();
   logEvent('graph_image_send_started', correlationId, { incomingMessageId: correlationId, attemptId, attemptStartedAt, phoneNumberId, filename });
@@ -731,6 +735,13 @@ export async function processIncomingText({
     // Quitar las líneas IMAGEN_CATALOGO: del texto que se envía por WhatsApp; las imágenes se mandan aparte.
     const requestedImages = parseCatalogImageRequests(reply).images;
     reply = parseCatalogImageRequests(reply).text;
+    // Saludo inicial únicamente: acompaña el saludo con una imagen de varios
+    // productos, variando entre banner 2 (decorativos) y banner 3 (maderas)
+    // según la conversación, para que no siempre sea la misma.
+    const isFirstMessage = typeof history !== 'undefined' && history.length === 0;
+    if (isFirstMessage && requestedImages.length === 0) {
+      requestedImages.push(MULTI_PRODUCT_IMAGES[conversation.id % MULTI_PRODUCT_IMAGES.length]);
+    }
 
     await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
     const naturalDelay = Math.min(
