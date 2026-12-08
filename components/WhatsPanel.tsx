@@ -48,6 +48,9 @@ function imageFileOf(m: Msg): string | null {
   const b = stripMarkers(m.content).match(/(\S+\.(png|jpg|jpeg|webp))/i);
   return m.message_type === 'image' && b ? b[1] : null;
 }
+const ESTADO: Record<string, string> = { sent: 'Enviado', delivered: 'Entregado', read: 'Leído', completed: 'Completado', send_rejected: 'No enviado', generation_unknown: 'Sin respuesta', failed: 'Fallido', queued: 'En cola', sending: 'Enviando' };
+function estadoEs(e: string) { return ESTADO[e] || e; }
+
 function lastText(c: Conv) {
   const last = c.messages[c.messages.length - 1];
   if (!last) return 'Sin mensajes';
@@ -261,7 +264,7 @@ const WhatsPanel: React.FC = () => {
                   <p style={{ margin: '2px 0' }}>Nombre de perfil: <strong style={{ color: C.text }}>{selected.display_name || 'Sin nombre de perfil'}</strong></p>
                   <p style={{ margin: '2px 0' }}>Cliente: {fmtNum(selected.whatsapp_number)} · Asistió {ASSISTANT_NUMBER} · Administrador</p>
                   <p style={{ margin: '2px 0' }}>Primer mensaje: {selected.messages[0] ? fmtDate(selected.messages[0].created_at) : '—'} · Último mensaje: {selected.messages.length ? fmtDate(selected.messages[selected.messages.length - 1].created_at) : '—'}</p>
-                  <p style={{ margin: '2px 0' }}>{selected.messages.length} mensajes · {selected.automated_status === 'automated' ? 'Automático' : 'Pausa humana'} · {lastOut ? `Última respuesta ${lastOut.delivery_state === 'read' ? 'leída' : lastOut.delivery_state}` : 'Sin respuesta aún'}</p>
+                  <p style={{ margin: '2px 0' }}>{selected.messages.length} mensajes · {selected.automated_status === 'automated' ? 'Automático' : 'Pausa humana'} · {lastOut ? `Última respuesta ${estadoEs(lastOut.delivery_state)}` : 'Sin respuesta aún'}</p>
                   <p style={{ margin: '2px 0' }}>Última actividad: {selected.messages.length ? fmtDate(selected.messages[selected.messages.length - 1].created_at) : '—'}. WhatsApp Cloud API no da presencia en línea.</p>
                 </div>
               )}
@@ -274,7 +277,7 @@ const WhatsPanel: React.FC = () => {
                       <div style={{ maxWidth: '75%', background: m.direction === 'outbound' ? C.out : C.in, borderRadius: 10, padding: '8px 12px', fontSize: 14, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                         {img && <img src={CATALOG_BASE + encodeURIComponent(img)} alt={img} style={{ maxWidth: '100%', borderRadius: 8, marginBottom: 6, display: 'block' }} />}
                         {text && <div>{text}</div>}
-                        <div style={{ fontSize: 11, color: '#b8c4cc', textAlign: 'right', marginTop: 4 }}>{fmtDate(m.created_at)}{m.direction === 'outbound' ? ` · ${m.delivery_state}` : ''}</div>
+                        <div style={{ fontSize: 11, color: '#b8c4cc', textAlign: 'right', marginTop: 4 }}>{fmtDate(m.created_at)}{m.direction === 'outbound' ? ` · ${estadoEs(m.delivery_state)}` : ''}</div>
                       </div>
                     </div>
                   );
