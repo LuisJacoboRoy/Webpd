@@ -33,6 +33,7 @@ const ProductList = lazy(() => import('./components/ProductList'));
 const ProductDetail = lazy(() => import('./components/ProductDetail'));
 const SearchResults = lazy(() => import('./components/SearchResults'));
 const AvisoPrivacidad = lazy(() => import('./components/AvisoPrivacidad'));
+const WhatsPanel = lazy(() => import('./components/WhatsPanel'));
 const BusinessLocationPage = lazy(() => import('./components/BusinessLocationPage'));
 
 const REVIEW_EXIT_PROMPT_KEY = 'webpd-review-exit-prompt-shown';
@@ -145,6 +146,15 @@ const SiteContent: React.FC = () => {
       'query-input': 'required name=search_term_string'
     }
   });
+
+  // Panel /whats: pantalla completa, sin Navbar/Footer del sitio público.
+  if (typeof window !== 'undefined' && window.location.pathname === '/whats') {
+    return (
+      <Suspense fallback={<LoadingComponent />}>
+        <WhatsPanel />
+      </Suspense>
+    );
+  }
 
   return (
     <div className="flex flex-col min-h-screen">
