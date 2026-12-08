@@ -1,0 +1,41 @@
+import { verifySession, getSupabaseClient } from '../../server/whatsapp-panel-auth.js';
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+}
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ ok: false });
+  const user = verifySession(process.env, req.headers.cookie || '');
+  if (!user) return res.status(401).json({ ok: false });
+  let body;
+  try { body = await readJson(req); } catch { return res.status(400).json({ ok: false, error: 'Cuerpo inválido' }); }
+  const text = String(body.text || '').trim();
+  const conversationId = Number(body.conversationId);
+  if (!text || !conversationId) return res.status(400).json({ ok: false, error: 'Falta el mensaje o la conversación.' });
+  if (text.length > 4096) return res.status(400).json({ ok: false, error: 'El mensaje es muy largo (máx. 4096 caracteres).' });
+  const env = process.env;
+  const supabase = getSupabaseClient(env);
+  const { data: conv, error: cErr } = await supabase
+    .from('whatsapp_conversations')
+    .select('id, whatsapp_number')
+    .eq('id', conversationId)
+    .single();
+  if (cErr || !conv) return res.status(404).json({ ok: false, error: 'Conversación no encontrada.' });
+  const url = `https://graph.facebook.com/v27.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
+  const graphRes = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: conv.whatsapp_number, type: 'text', text: { body: text } }),
+  });
+  const graphData = await graphRes.json().catch(() => ({}));
+  if (!graphRes.ok) {
+    await supabase.from('whatsapp_messages').insert({ conversation_id: conversationId, direction: 'outbound', role: 'assistant', content: text, message_type: 'text', delivery_state: 'send_rejected' });
+    return res.status(502).json({ ok: false, error: 'WhatsApp rechazó el envío.', detail: graphData?.error?.message || '' });
+  }
+  const { data: row } = await supabase.from('whatsapp_messages').insert({ conversation_id: conversationId, direction: 'outbound', role: 'assistant', content: text, message_type: 'text', delivery_state: 'sent' }).select('id, conversation_id, direction, role, content, message_type, delivery_state, created_at').single();
+  await supabase.from('whatsapp_conversations').update({ updated_at: new Date().toISOString() }).eq('id', conversationId);
+  return res.status(200).json({ ok: true, message: row || null, wamid: graphData?.messages?.[0]?.id || null });
+}
