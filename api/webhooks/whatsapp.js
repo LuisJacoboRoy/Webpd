@@ -108,6 +108,13 @@ function normalizeWebhookEvents(payload) {
       const metadata = value.metadata || {};
       const whatsappNumber = metadata.display_phone_number || null;
       const phoneNumberId = metadata.phone_number_id || null;
+      // Nombre de perfil que Meta manda en value.contacts: [{wa_id, profile:{name}}]
+      const contactNames = {};
+      for (const contact of Array.isArray(value.contacts) ? value.contacts : []) {
+        if (typeof contact?.wa_id === 'string' && typeof contact?.profile?.name === 'string' && contact.profile.name.trim()) {
+          contactNames[contact.wa_id] = contact.profile.name.trim();
+        }
+      }
       const initialCount = records.length;
 
       for (const message of Array.isArray(value.messages) ? value.messages : []) {
@@ -119,6 +126,7 @@ function normalizeWebhookEvents(payload) {
           event_type: 'message',
           message_id: message.id,
           sender_number: message.from || null,
+          sender_name: contactNames[message.from] || null,
           whatsapp_number: whatsappNumber,
           phone_number_id: phoneNumberId,
           message_type: message.type,
@@ -348,6 +356,7 @@ export function createWhatsAppWebhookHandler(options = {}) {
           message: {
             id: record.message_id,
             from: record.sender_number,
+            displayName: record.sender_name || null,
             timestamp: record.meta_timestamp
               ? String(Math.floor(new Date(record.meta_timestamp).getTime() / 1000))
               : null,
