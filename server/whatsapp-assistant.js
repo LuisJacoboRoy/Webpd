@@ -237,13 +237,13 @@ async function setMessageState(supabase, rowId, state, metaMessageId) {
   if (error) throw createAssistantError(error);
 }
 
-async function insertGeneratedReply(supabase, conversationId, messageId, content, messageType = 'text') {
+async function insertGeneratedReply(supabase, conversationId, messageId, content, messageType = 'text', replyToMessageId = messageId) {
   const { data, error } = await supabase
     .from('whatsapp_messages')
     .insert({
       conversation_id: conversationId,
       meta_message_id: null,
-      reply_to_message_id: messageId,
+      reply_to_message_id: replyToMessageId,
       direction: 'outbound',
       role: 'assistant',
       content,
@@ -757,7 +757,7 @@ export async function processIncomingText({
         const allowed = requestedImages.slice(0, Math.max(0, MAX_CATALOG_IMAGES_PER_CLIENT - alreadySent));
         for (const filename of allowed) {
           try {
-            const imageRecord = await insertGeneratedReply(supabase, conversation.id, message.id, '[imagen catálogo] ' + filename, 'image');
+            const imageRecord = await insertGeneratedReply(supabase, conversation.id, message.id, '[imagen catálogo] ' + filename, 'image', null);
             await setMessageState(supabase, imageRecord.id, 'sending');
             const imageMetaId = await sendWhatsAppImage({
               accessToken: config.whatsappAccessToken,
