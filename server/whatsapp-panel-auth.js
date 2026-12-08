@@ -72,11 +72,11 @@ export function verifySession(env, cookieHeader) {
 }
 
 export function sessionCookie(env, username) {
-  return `${COOKIE_NAME}=${signSession(env, username)}; HttpOnly; Secure; SameSite=Lax; Path=/whats; Max-Age=${SESSION_TTL_MS / 1000}`;
+  return `${COOKIE_NAME}=${signSession(env, username)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_MS / 1000}`;
 }
 
 export function clearCookie() {
-  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/whats; Max-Age=0`;
+  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 }
 
 function json(res, status, body, cookie) {
