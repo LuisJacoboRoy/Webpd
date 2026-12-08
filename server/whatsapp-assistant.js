@@ -237,6 +237,11 @@ async function setMessageState(supabase, rowId, state, metaMessageId) {
   if (error) throw createAssistantError(error);
 }
 
+async function setOutboundMessageType(supabase, rowId, messageType) {
+  const { error } = await supabase.from('whatsapp_messages').update({ message_type: messageType }).eq('id', rowId);
+  if (error) throw createAssistantError(error);
+}
+
 async function insertGeneratedReply(supabase, conversationId, messageId, content, messageType = 'text', replyToMessageId = messageId) {
   const { data, error } = await supabase
     .from('whatsapp_messages')
@@ -737,6 +742,29 @@ export async function processIncomingText({
     const attemptId = randomUUID();
     await setMessageState(supabase, outboundRecord.id, 'sending');
     sendStarted = true;
+
+    // Si es una sola imagen, texto + imagen van en la misma respuesta de WhatsApp:
+    // la imagen lleva el texto como caption. Así solo hay un mensaje saliente
+    // por mensaje entrante y no se choca con el índice único de Supabase.
+    if (requestedImages.length === 1 && reply.length > 0 && reply.length <= 1024) {
+      await setOutboundMessageType(supabase, outboundRecord.id, 'image');
+      const imageMetaMessageId = await sendWhatsAppImage({
+        accessToken: config.whatsappAccessToken,
+        phoneNumberId: config.whatsappPhoneNumberId,
+        recipient: message.from,
+        filename: requestedImages[0],
+        caption: reply,
+        correlationId,
+        attemptId,
+      });
+      sendOutcome = 'accepted';
+      acceptedMetaMessageId = imageMetaMessageId;
+      await setMessageState(supabase, outboundRecord.id, 'sent', imageMetaMessageId);
+      await setInboundState(supabase, message.id, 'completed');
+      logEvent('outbound_persisted', correlationId, { attemptId, metaMessageId: imageMetaMessageId, state: 'sent', messageType: 'image' });
+      return { status: 'replied', metaMessageId: imageMetaMessageId };
+    }
+
     const metaMessageId = await sendWhatsAppText({
       accessToken: config.whatsappAccessToken,
       phoneNumberId: config.whatsappPhoneNumberId,
