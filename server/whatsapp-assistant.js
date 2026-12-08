@@ -99,19 +99,26 @@ async function readKnowledge() {
   return readFile(KNOWLEDGE_FILE, 'utf8');
 }
 
-async function getConversation(supabase, whatsappNumber) {
+async function getConversation(supabase, whatsappNumber, displayName = null) {
   const { data, error } = await supabase
     .from('whatsapp_conversations')
-    .select('id, whatsapp_number, automated_status')
+    .select('id, whatsapp_number, display_name, automated_status')
     .eq('whatsapp_number', whatsappNumber)
     .maybeSingle();
   if (error) throw createAssistantError(error);
-  if (data) return data;
+  if (data) {
+    // Guardar/actualizar el nombre de perfil que manda Meta en el webhook.
+    if (displayName && data.display_name !== displayName) {
+      await supabase.from('whatsapp_conversations').update({ display_name: displayName, updated_at: new Date().toISOString() }).eq('id', data.id);
+      data.display_name = displayName;
+    }
+    return data;
+  }
 
   const { data: created, error: createError } = await supabase
     .from('whatsapp_conversations')
-    .insert({ whatsapp_number: whatsappNumber })
-    .select('id, whatsapp_number, automated_status')
+    .insert({ whatsapp_number: whatsappNumber, display_name: displayName || null })
+    .select('id, whatsapp_number, display_name, automated_status')
     .single();
   if (createError) throw createAssistantError(createError);
   return created;
@@ -646,7 +653,7 @@ export async function processIncomingText({
   let sendOutcome = null;
   let acceptedMetaMessageId = null;
   try {
-    const conversation = await getConversation(supabase, message.from);
+    const conversation = await getConversation(supabase, message.from, message.displayName || null);
     if (conversation.automated_status !== 'automated') {
       const inserted = await persistInbound(supabase, conversation.id, message);
       if (inserted) {
