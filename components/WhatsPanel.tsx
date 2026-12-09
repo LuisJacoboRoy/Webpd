@@ -26,7 +26,7 @@ const TEST_NUMBER = '5212871311971';
 const CATALOG_BASE = 'https://pinturasdiamante.com/img/catalog/';
 
 type Msg = { id: number; conversation_id: number; direction: string; role: string; content: string; message_type: string; delivery_state: string; created_at: string };
-type Conv = { id: number; whatsapp_number: string; display_name: string | null; automated_status: string; created_at: string; updated_at: string; messages: Msg[] };
+type Conv = { id: number; whatsapp_number: string; display_name: string | null; automated_status: string; created_at: string; updated_at: string; messages: Msg[]; businessNumber?: string | null; businessPhoneNumberId?: string | null };
 
 function fmtDate(iso: string) {
   try {
@@ -78,7 +78,8 @@ const WhatsPanel: React.FC = () => {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [filter, setFilter] = useState<'todas' | 'reales' | 'pruebas'>('todas');
   const [search, setSearch] = useState('');
-  const [showAllNumbers, setShowAllNumbers] = useState(true);
+  const [businessFilter, setBusinessFilter] = useState<string>('all');
+  const [businessNumbers, setBusinessNumbers] = useState<{ phoneNumberId: string; displayNumber: string }[]>([]);
   const [headerOpen, setHeaderOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -103,6 +104,7 @@ const WhatsPanel: React.FC = () => {
     if (status !== 200 || !data.ok) { setLoadError(data.error || 'No se pudieron cargar las conversaciones.'); return; }
     setLoadError('');
     setConvs(data.conversations || []);
+    setBusinessNumbers(data.businessNumbers || []);
     setSelectedId((prev) => prev ?? (data.conversations?.[0]?.id ?? null));
   }
 
@@ -135,6 +137,7 @@ const WhatsPanel: React.FC = () => {
   const selected = convs.find((c) => c.id === selectedId) || convs[0];
   const totalMsgs = convs.reduce((n, c) => n + c.messages.length, 0);
   const filtered = convs.filter((c) => {
+    if (businessFilter !== 'all' && (c as Conv).businessPhoneNumberId && (c as Conv).businessPhoneNumberId !== businessFilter) return false;
     if (filter === 'pruebas' && c.whatsapp_number !== TEST_NUMBER) return false;
     if (filter === 'reales' && c.whatsapp_number === TEST_NUMBER) return false;
     if (search && !(c.whatsapp_number.includes(search) || (c.display_name || '').toLowerCase().includes(search.toLowerCase()))) return false;
@@ -227,11 +230,14 @@ const WhatsPanel: React.FC = () => {
         <aside style={{ width: 340, maxWidth: '100%', borderRight: `1px solid ${C.line}`, padding: 12, minHeight: '70vh' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <strong style={{ fontFamily: FONT_D }}>Número asistiendo</strong>
-            <button onClick={() => setShowAllNumbers(!showAllNumbers)} style={{ background: showAllNumbers ? C.green : C.panel2, color: '#fff', border: 0, borderRadius: 20, padding: '6px 12px', cursor: 'pointer', fontSize: 12 }}>
-              {showAllNumbers ? 'Todos los números' : `${ASSISTANT_NUMBER} · Administrador`}
-            </button>
+            <select value={businessFilter} onChange={(e) => setBusinessFilter(e.target.value)} style={{ background: C.panel2, color: '#fff', border: `1px solid ${C.line}`, borderRadius: 20, padding: '6px 10px', cursor: 'pointer', fontSize: 12, fontFamily: FONT, maxWidth: 210 }}>
+              <option value="all">Todos los números</option>
+              {businessNumbers.map((b) => (
+                <option key={b.phoneNumberId} value={b.phoneNumberId}>{b.displayNumber || b.phoneNumberId} · Administrador</option>
+              ))}
+            </select>
           </div>
-          <p style={{ fontSize: 13, color: C.muted, margin: '8px 0' }}>{ASSISTANT_NUMBER} · Administrador</p>
+          <p style={{ fontSize: 13, color: C.muted, margin: '8px 0' }}>{businessFilter === 'all' ? `${ASSISTANT_NUMBER} · Administrador` : `${(businessNumbers.find((b) => b.phoneNumberId === businessFilter)?.displayNumber || ASSISTANT_NUMBER)} · Administrador`}</p>
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar por número o nombre…" style={{ width: '100%', padding: '9px 10px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.panel, color: C.text, fontSize: 13, fontFamily: FONT }} />
           <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
             {([['todas', 'Todas'], ['reales', 'Clientes reales'], ['pruebas', 'Pruebas']] as const).map(([k, label]) => (
@@ -262,7 +268,7 @@ const WhatsPanel: React.FC = () => {
               {headerOpen && (
                 <div style={{ padding: '12px 16px', background: C.panel, borderBottom: `1px solid ${C.line}`, fontSize: 13, color: C.muted }}>
                   <p style={{ margin: '2px 0' }}>Nombre de perfil: <strong style={{ color: C.text }}>{selected.display_name || 'Sin nombre de perfil'}</strong></p>
-                  <p style={{ margin: '2px 0' }}>Cliente: {fmtNum(selected.whatsapp_number)} · Asistió {ASSISTANT_NUMBER} · Administrador</p>
+                  <p style={{ margin: '2px 0' }}>Cliente: {fmtNum(selected.whatsapp_number)} · Asistió {selected.businessNumber || ASSISTANT_NUMBER} · Administrador</p>
                   <p style={{ margin: '2px 0' }}>Primer mensaje: {selected.messages[0] ? fmtDate(selected.messages[0].created_at) : '—'} · Último mensaje: {selected.messages.length ? fmtDate(selected.messages[selected.messages.length - 1].created_at) : '—'}</p>
                   <p style={{ margin: '2px 0' }}>{selected.messages.length} mensajes · {selected.automated_status === 'automated' ? 'Automático' : 'Pausa humana'} · {lastOut ? `Última respuesta ${estadoEs(lastOut.delivery_state)}` : 'Sin respuesta aún'}</p>
                   <p style={{ margin: '2px 0' }}>Última actividad: {selected.messages.length ? fmtDate(selected.messages[selected.messages.length - 1].created_at) : '—'}. WhatsApp Cloud API no da presencia en línea.</p>

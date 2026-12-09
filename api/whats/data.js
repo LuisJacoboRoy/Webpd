@@ -25,8 +25,39 @@ export default async function handler(req, res) {
     }
     const byConv = {};
     for (const m of msgs) (byConv[m.conversation_id] = byConv[m.conversation_id] || []).push(m);
-    const conversations = (convs || []).map((c) => ({ ...c, messages: byConv[c.id] || [] }));
-    return res.status(200).json({ ok: true, assistantNumber: '+52 1 951 161 2598', conversations });
+    // A qué número de la empresa escribió cada cliente (último evento del webhook).
+    const bizBySender = {};
+    if ((convs || []).length) {
+      const senders = (convs || []).map((c) => c.whatsapp_number);
+      const { data: evs } = await supabase
+        .from('whatsapp_webhook_events')
+        .select('sender_number, whatsapp_number, phone_number_id, received_at')
+        .in('sender_number', senders)
+        .not('phone_number_id', 'is', null)
+        .order('received_at', { ascending: false })
+        .limit(500);
+      for (const e of evs || []) {
+        if (!bizBySender[e.sender_number]) {
+          bizBySender[e.sender_number] = { businessNumber: e.whatsapp_number, businessPhoneNumberId: e.phone_number_id };
+        }
+      }
+    }
+    const businessNumbers = [];
+    const seenBiz = new Set();
+    for (const c of convs || []) {
+      const b = bizBySender[c.whatsapp_number];
+      if (b && !seenBiz.has(b.businessPhoneNumberId)) {
+        seenBiz.add(b.businessPhoneNumberId);
+        businessNumbers.push({ phoneNumberId: b.businessPhoneNumberId, displayNumber: b.businessNumber });
+      }
+    }
+    const conversations = (convs || []).map((c) => ({
+      ...c,
+      messages: byConv[c.id] || [],
+      businessNumber: bizBySender[c.whatsapp_number]?.businessNumber || null,
+      businessPhoneNumberId: bizBySender[c.whatsapp_number]?.businessPhoneNumberId || null,
+    }));
+    return res.status(200).json({ ok: true, assistantNumber: '+52 1 951 161 2598', businessNumbers, conversations });
   } catch (e) {
     return res.status(500).json({ ok: false, error: String(e && e.message ? e.message : e) });
   }

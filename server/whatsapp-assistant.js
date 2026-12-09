@@ -95,6 +95,48 @@ export function getAssistantEnvironment(env = process.env) {
   };
 }
 
+// Multi-número (coexistencia): cada número de la empresa tiene su propio
+// phone_number_id y su propio token. Se configuran todos juntos en UNA sola
+// variable Shared de Vercel (Secret): WHATSAPP_NUMBERS_JSON, un arreglo JSON:
+//   [{"phoneNumberId":"1454836857714079","accessToken":"<token>",
+//     "messagingAccountId":"1129795196632856","label":"Diamante pinturas",
+//     "displayNumber":"+52 1 951 161 2598"}]
+// Si la variable no existe o el número no está en la lista, se usa la
+// configuración actual de un solo número (WHATSAPP_ACCESS_TOKEN y
+// WHATSAPP_PHONE_NUMBER_ID), así el número de producción sigue igual.
+export function parseWhatsAppNumbers(env = process.env) {
+  try {
+    const raw = env.WHATSAPP_NUMBERS_JSON;
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((n) => n && typeof n.phoneNumberId === 'string' && typeof n.accessToken === 'string')
+      .map((n) => ({
+        phoneNumberId: n.phoneNumberId,
+        accessToken: n.accessToken,
+        messagingAccountId: typeof n.messagingAccountId === 'string' ? n.messagingAccountId : null,
+        label: typeof n.label === 'string' ? n.label : null,
+        displayNumber: typeof n.displayNumber === 'string' ? n.displayNumber : null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function resolveWhatsAppNumber(env = process.env, phoneNumberId = null) {
+  const fallback = {
+    accessToken: env.WHATSAPP_ACCESS_TOKEN,
+    phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID,
+    messagingAccountId: env.WHATSAPP_MESSAGING_ACCOUNT_ID,
+    label: null,
+    displayNumber: null,
+  };
+  if (!phoneNumberId) return fallback;
+  const found = parseWhatsAppNumbers(env).find((n) => n.phoneNumberId === String(phoneNumberId));
+  return found || fallback;
+}
+
 async function readKnowledge() {
   return readFile(KNOWLEDGE_FILE, 'utf8');
 }
@@ -618,6 +660,7 @@ export async function processIncomingText({
   env = process.env,
   getSupabaseClient,
   message,
+  phoneNumberId = null,
   delay = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
   if (
@@ -635,6 +678,10 @@ export async function processIncomingText({
   const correlationId = message.id || 'missing-message-id';
   logEvent('assistant_started', correlationId);
   const config = getAssistantEnvironment(env);
+  // Número de la empresa al que escribió el cliente (metadata.phone_number_id
+  // del webhook). Con un solo número es el de producción; con varios números
+  // en coexistencia es el número de ese cliente.
+  const number = resolveWhatsAppNumber(env, phoneNumberId);
   if (!config.supabaseUrl || !config.supabaseServiceRoleKey) {
     return { status: 'not_configured' };
   }
@@ -680,8 +727,8 @@ export async function processIncomingText({
     logEvent('inbound_persisted', correlationId, { state: 'processing' });
 
     if (
-      !config.whatsappAccessToken ||
-      !config.whatsappPhoneNumberId ||
+      !number.accessToken ||
+      !number.phoneNumberId ||
       !config.geminiApiKey
     ) {
       await setInboundState(supabase, message.id, 'generation_failed');
@@ -724,8 +771,8 @@ export async function processIncomingText({
         throw new AssistantError('KNOWLEDGE_READ_ERROR');
       }
 
-      await markSeen(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
-      await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
+      await markSeen(number.accessToken, number.phoneNumberId, message.id);
+      await showTyping(number.accessToken, number.phoneNumberId, message.id);
       generationStarted = true;
       reply = await generateGeminiReply({
         apiKey: config.geminiApiKey,
@@ -750,7 +797,7 @@ export async function processIncomingText({
       requestedImages.push(MULTI_PRODUCT_IMAGES[conversation.id % MULTI_PRODUCT_IMAGES.length]);
     }
 
-    await showTyping(config.whatsappAccessToken, config.whatsappPhoneNumberId, message.id);
+    await showTyping(number.accessToken, number.phoneNumberId, message.id);
     const naturalDelay = Math.min(
       2200,
       700 + message.text.body.length * 12 + reply.length * 8
@@ -767,8 +814,8 @@ export async function processIncomingText({
     if (requestedImages.length === 1 && reply.length > 0 && reply.length <= 1024) {
       await setOutboundMessageType(supabase, outboundRecord.id, 'image');
       const imageMetaMessageId = await sendWhatsAppImage({
-        accessToken: config.whatsappAccessToken,
-        phoneNumberId: config.whatsappPhoneNumberId,
+        accessToken: number.accessToken,
+        phoneNumberId: number.phoneNumberId,
         recipient: message.from,
         filename: requestedImages[0],
         caption: reply,
@@ -784,8 +831,8 @@ export async function processIncomingText({
     }
 
     const metaMessageId = await sendWhatsAppText({
-      accessToken: config.whatsappAccessToken,
-      phoneNumberId: config.whatsappPhoneNumberId,
+      accessToken: number.accessToken,
+      phoneNumberId: number.phoneNumberId,
       recipient: message.from,
       text: reply,
       correlationId,
@@ -806,8 +853,8 @@ export async function processIncomingText({
             const imageRecord = await insertGeneratedReply(supabase, conversation.id, message.id, '[imagen catálogo] ' + filename, 'image', null);
             await setMessageState(supabase, imageRecord.id, 'sending');
             const imageMetaId = await sendWhatsAppImage({
-              accessToken: config.whatsappAccessToken,
-              phoneNumberId: config.whatsappPhoneNumberId,
+              accessToken: number.accessToken,
+              phoneNumberId: number.phoneNumberId,
               recipient: message.from,
               filename,
               correlationId,

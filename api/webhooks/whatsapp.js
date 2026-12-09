@@ -353,6 +353,7 @@ export function createWhatsAppWebhookHandler(options = {}) {
         const result = await processAssistantMessage({
           env,
           getSupabaseClient,
+          phoneNumberId: record.phone_number_id || null,
           message: {
             id: record.message_id,
             from: record.sender_number,

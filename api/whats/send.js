@@ -1,4 +1,5 @@
 import { verifySession, getSupabaseClient } from '../../server/whatsapp-panel-auth.js';
+import { resolveWhatsAppNumber } from '../../server/whatsapp-assistant.js';
 
 async function readJson(req) {
   const chunks = [];
@@ -24,10 +25,23 @@ export default async function handler(req, res) {
     .eq('id', conversationId)
     .single();
   if (cErr || !conv) return res.status(404).json({ ok: false, error: 'Conversación no encontrada.' });
-  const url = `https://graph.facebook.com/v27.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
+  // Número de la empresa que asiste esta conversación: el último evento del
+  // webhook para ese cliente dice a qué número escribió (phone_number_id).
+  // Sin ese dato, se usa el número de producción actual.
+  let businessPhoneNumberId = null;
+  const { data: ev } = await supabase
+    .from('whatsapp_webhook_events')
+    .select('phone_number_id')
+    .eq('sender_number', conv.whatsapp_number)
+    .not('phone_number_id', 'is', null)
+    .order('received_at', { ascending: false })
+    .limit(1);
+  if (ev && ev[0]) businessPhoneNumberId = ev[0].phone_number_id;
+  const number = resolveWhatsAppNumber(env, businessPhoneNumberId);
+  const url = `https://graph.facebook.com/v27.0/${number.phoneNumberId}/messages`;
   const graphRes = await fetch(url, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${number.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: conv.whatsapp_number, type: 'text', text: { body: text } }),
   });
   const graphData = await graphRes.json().catch(() => ({}));
