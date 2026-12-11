@@ -64,6 +64,7 @@ function estadoEs(e: string) { return ESTADO[e] || e; }
 function lastText(c: Conv) {
   const last = c.messages[c.messages.length - 1];
   if (!last) return 'Sin mensajes';
+  if (last.message_type === 'image' && last.content.startsWith('[imagen enviada desde panel]')) return '🖼️ Imagen enviada desde el panel';
   const tpl = parseTemplate(last);
   if (tpl) return `📋 Plantilla ${tpl.template}: ${tpl.body.replace(/\s+/g, ' ').slice(0, 60)}`;
   const img = imageFileOf(last);
@@ -104,6 +105,8 @@ const WhatsPanel: React.FC = () => {
   const [calling, setCalling] = useState(false);
   const [callSecs, setCallSecs] = useState(0);
   const [previewMsgs, setPreviewMsgs] = useState<{ id: string; kind: string; text: string }[]>([]);
+  const [pendingImage, setPendingImage] = useState<{ file: File; url: string } | null>(null);
+  const [sentImageUrls, setSentImageUrls] = useState<Record<number, string>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const imgRef = useRef<HTMLInputElement>(null);
@@ -171,9 +174,33 @@ const WhatsPanel: React.FC = () => {
   }
   function handleLogout() { api('logout', {}); setAuthed(false); setChanging(false); setPass(''); setConvs([]); }
 
+  function pickImage(file: File) {
+    if (!['image/jpeg', 'image/png'].includes(file.type)) { setSendError('Solo se pueden enviar imágenes JPG o PNG.'); return; }
+    if (file.size > 3 * 1024 * 1024) { setSendError('La imagen debe pesar máximo 3 MB.'); return; }
+    setSendError('');
+    setPendingImage({ file, url: URL.createObjectURL(file) });
+  }
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
-    if (!draft.trim() || !selected || sending) return;
+    if (!selected || sending) return;
+    if (pendingImage) {
+      setSending(true); setSendError('');
+      const caption = draft.trim();
+      const imageBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = reject;
+        reader.readAsDataURL(pendingImage.file);
+      }).catch(() => '');
+      const { status, data } = await api('send', { conversationId: selected.id, imageBase64, mimeType: pendingImage.file.type, caption });
+      setSending(false);
+      if (status !== 200 || !data.ok) { setSendError(data.error || 'No se pudo enviar la imagen.'); return; }
+      if (data.message?.id) setSentImageUrls((prev) => ({ ...prev, [data.message.id]: pendingImage.url }));
+      setPendingImage(null); setDraft('');
+      loadData();
+      return;
+    }
+    if (!draft.trim()) return;
     setSending(true); setSendError('');
     const text = draft.trim(); setDraft('');
     const { status, data } = await api('send', { conversationId: selected.id, text });
@@ -300,6 +327,21 @@ const WhatsPanel: React.FC = () => {
                       </div>
                     );
                   }
+                  if (m.message_type === 'image' && m.content.startsWith('[imagen enviada desde panel]')) {
+                    const caption = m.content.replace('[imagen enviada desde panel]', '').trim();
+                    const localUrl = sentImageUrls[m.id];
+                    return (
+                      <div key={m.id} style={{ display: 'flex', justifyContent: m.direction === 'outbound' ? 'flex-end' : 'flex-start', marginBottom: 8 }}>
+                        <div style={{ width: 280, maxWidth: '80%', background: m.direction === 'outbound' ? C.out : C.in, borderRadius: 10, overflow: 'hidden', fontSize: 14 }}>
+                          {localUrl
+                            ? <img src={localUrl} alt="Imagen enviada desde el panel" style={{ width: '100%', display: 'block' }} />
+                            : <div style={{ padding: '18px 12px', textAlign: 'center', color: '#b8c4cc', fontSize: 13 }}>🖼️ Imagen enviada desde el panel</div>}
+                          {caption && <div style={{ padding: '8px 12px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{caption}</div>}
+                          <div style={{ fontSize: 11, color: '#b8c4cc', textAlign: 'right', padding: '4px 12px 8px' }}>{fmtDate(m.created_at)}{m.direction === 'outbound' ? ` · ${estadoEs(m.delivery_state)}` : ''}</div>
+                        </div>
+                      </div>
+                    );
+                  }
                   const img = imageFileOf(m);
                   const text = stripMarkers(m.content);
                   return (
@@ -328,6 +370,13 @@ const WhatsPanel: React.FC = () => {
                   <button onClick={() => { setRecording(false); setRecSecs(0); }} style={{ background: 'transparent', border: `1px solid ${C.line}`, color: C.text, borderRadius: 8, padding: '6px 12px', cursor: 'pointer' }}>Cancelar</button>
                 </div>
               )}
+              {pendingImage && (
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '10px 12px', background: C.panel, borderTop: `1px solid ${C.line}` }}>
+                  <img src={pendingImage.url} alt="Vista previa" style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 8, display: 'block' }} />
+                  <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: C.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{pendingImage.file.name} · {(pendingImage.file.size / 1024).toFixed(0)} KB{sending ? ' · Enviando…' : ''}</div>
+                  {!sending && <button type="button" onClick={() => setPendingImage(null)} style={{ background: 'transparent', border: `1px solid ${C.line}`, color: C.text, borderRadius: 8, padding: '6px 10px', cursor: 'pointer' }}>Quitar</button>}
+                </div>
+              )}
               <form onSubmit={handleSend} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: 12, background: C.panel }}>
                 <div style={{ position: 'relative' }}>
                   <button type="button" onClick={() => setMenuOpen(!menuOpen)} style={{ background: C.panel2, color: C.text, border: 0, borderRadius: '50%', width: 36, height: 36, cursor: 'pointer', fontSize: 18 }}>+</button>
@@ -340,8 +389,8 @@ const WhatsPanel: React.FC = () => {
                   )}
                 </div>
                 <input type="file" ref={fileRef} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; if (f) addPreview('file', `📎 ${f.name}`); e.target.value = ''; }} />
-                <input type="file" accept="image/*" ref={imgRef} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; if (f) addPreview('image', `🖼️ ${f.name}`); e.target.value = ''; }} />
-                <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Escribe un mensaje…" style={{ flex: 1, padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.bg, color: C.text, fontSize: 13, fontFamily: FONT }} />
+                <input type="file" accept="image/jpeg,image/png" ref={imgRef} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; if (f) pickImage(f); e.target.value = ''; }} />
+                <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={pendingImage ? 'Agrega un comentario (opcional)…' : 'Escribe un mensaje…'} style={{ flex: 1, padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.bg, color: C.text, fontSize: 13, fontFamily: FONT }} />
                 <button type="button" onClick={() => setCalling(true)} title="Llamada (vista previa)" style={{ background: C.green, color: '#fff', border: 0, borderRadius: '50%', width: 36, height: 36, cursor: 'pointer', fontSize: 16 }}>📞</button>
                 <button type="submit" disabled={sending} style={{ background: C.green, color: '#fff', border: 0, borderRadius: 8, padding: '10px 16px', cursor: 'pointer', fontWeight: 600 }}>{sending ? 'Enviando…' : 'Enviar'}</button>
               </form>
