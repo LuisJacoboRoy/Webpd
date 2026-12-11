@@ -48,12 +48,24 @@ function imageFileOf(m: Msg): string | null {
   const b = stripMarkers(m.content).match(/(\S+\.(png|jpg|jpeg|webp))/i);
   return m.message_type === 'image' && b ? b[1] : null;
 }
+type TplButton = { type: string; text: string; url?: string; phone_number?: string };
+type Tpl = { template: string; header_image?: string; body: string; footer?: string; buttons?: TplButton[] };
+function parseTemplate(m: Msg): Tpl | null {
+  if (m.message_type !== 'template') return null;
+  try {
+    const t = JSON.parse(m.content);
+    if (t && typeof t.body === 'string') return t as Tpl;
+  } catch { /* contenido anterior en texto plano */ }
+  return { template: 'plantilla', body: m.content };
+}
 const ESTADO: Record<string, string> = { sent: 'Enviado', delivered: 'Entregado', read: 'Leído', completed: 'Completado', send_rejected: 'No enviado', generation_unknown: 'Sin respuesta', failed: 'Fallido', queued: 'En cola', sending: 'Enviando' };
 function estadoEs(e: string) { return ESTADO[e] || e; }
 
 function lastText(c: Conv) {
   const last = c.messages[c.messages.length - 1];
   if (!last) return 'Sin mensajes';
+  const tpl = parseTemplate(last);
+  if (tpl) return `📋 Plantilla ${tpl.template}: ${tpl.body.replace(/\s+/g, ' ').slice(0, 60)}`;
   const img = imageFileOf(last);
   if (img) return '📷 Imagen del catálogo';
   return stripMarkers(last.content).replace(/\s+/g, ' ').slice(0, 80) || 'Sin mensajes';
@@ -270,6 +282,24 @@ const WhatsPanel: React.FC = () => {
               )}
               <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: 16, maxHeight: '62vh', background: C.bg }}>
                 {selMsgs.map((m) => {
+                  const tpl = parseTemplate(m);
+                  if (tpl) {
+                    return (
+                      <div key={m.id} style={{ display: 'flex', justifyContent: m.direction === 'outbound' ? 'flex-end' : 'flex-start', marginBottom: 8 }}>
+                        <div style={{ width: 320, maxWidth: '85%', background: m.direction === 'outbound' ? C.out : C.in, borderRadius: 10, overflow: 'hidden', fontSize: 14 }}>
+                          {tpl.header_image && <img src={tpl.header_image} alt={`Plantilla ${tpl.template}`} style={{ width: '100%', display: 'block' }} />}
+                          <div style={{ padding: '8px 12px 4px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{tpl.body}</div>
+                          {tpl.footer && <div style={{ padding: '0 12px', fontSize: 12, color: '#b8c4cc' }}>{tpl.footer}</div>}
+                          <div style={{ fontSize: 11, color: '#b8c4cc', textAlign: 'right', padding: '2px 12px 8px' }}>{fmtDate(m.created_at)}{m.direction === 'outbound' ? ` · ${estadoEs(m.delivery_state)}` : ''}</div>
+                          {(tpl.buttons || []).map((b, i) => (
+                            <div key={i} style={{ borderTop: `1px solid ${C.line}`, padding: '9px 12px', textAlign: 'center', color: C.accent, fontSize: 14 }}>
+                              {b.type === 'URL' ? '↗ ' : b.type === 'PHONE_NUMBER' ? '📞 ' : '↩ '}{b.text}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  }
                   const img = imageFileOf(m);
                   const text = stripMarkers(m.content);
                   return (
