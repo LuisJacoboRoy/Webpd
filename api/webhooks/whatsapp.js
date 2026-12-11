@@ -41,6 +41,24 @@ function createSafePayload(payload) {
   };
 }
 
+// Errores que Meta manda en los estados de entrega (status.errors), por ejemplo
+// cuando un mensaje queda "failed". Sin esto no se sabe el motivo del fallo.
+function getStatusErrors(status) {
+  if (!Array.isArray(status?.errors)) return null;
+  const errors = status.errors
+    .filter(error => error && typeof error === 'object')
+    .map(error => ({
+      code: Number.isInteger(error.code) ? error.code : null,
+      title: typeof error.title === 'string' ? error.title.slice(0, 200) : null,
+      message: typeof error.message === 'string' ? error.message.slice(0, 500) : null,
+      details: typeof error.error_data?.details === 'string'
+        ? error.error_data.details.slice(0, 500)
+        : null,
+    }))
+    .filter(error => error.code !== null || error.title || error.message || error.details);
+  return errors.length > 0 ? errors : null;
+}
+
 function getHeader(req, name) {
   const headers = req.headers;
   const value = typeof headers?.get === 'function'
@@ -141,6 +159,7 @@ function normalizeWebhookEvents(payload) {
         if (typeof status?.id !== 'string' || typeof status.status !== 'string') {
           throw new Error('Invalid WhatsApp message status event');
         }
+        const statusErrors = getStatusErrors(status);
         records.push({
           event_key: getEventKey([
             'status',
@@ -158,7 +177,9 @@ function normalizeWebhookEvents(payload) {
           content: null,
           meta_timestamp: parseUnixTimestamp(status.timestamp),
           message_state: status.status,
-          payload: createSafePayload(payload),
+          payload: statusErrors
+            ? { ...createSafePayload(payload), status_errors: statusErrors }
+            : createSafePayload(payload),
         });
       }
 
@@ -322,6 +343,9 @@ export function createWhatsAppWebhookHandler(options = {}) {
           if (statusError) throw statusError;
           logEvent('delivery_status_updated', correlationId, {
             state: record.message_state,
+            ...(record.payload?.status_errors
+              ? { errors: record.payload.status_errors }
+              : {}),
           });
         }
       }
