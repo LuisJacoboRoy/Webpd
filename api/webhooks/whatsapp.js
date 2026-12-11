@@ -114,6 +114,28 @@ function getMessageContent(message) {
   return Object.keys(content).length > 0 ? content : null;
 }
 
+function cleanShort(value, max = 200) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null;
+}
+
+// Accion de boton de plantilla (respuesta rapida) o interactivo.
+// Solo se registra; no dispara respuesta del agente.
+function getButtonAction(message) {
+  const contextId = cleanShort(message?.context?.id, 200);
+  if (message?.type === 'button') {
+    const text = cleanShort(message.button?.text);
+    if (!text) return null;
+    return { kind: 'quick_reply', text, payload: cleanShort(message.button?.payload), context_message_id: contextId };
+  }
+  if (message?.type === 'interactive') {
+    const reply = message.interactive?.button_reply || message.interactive?.list_reply;
+    const text = cleanShort(reply?.title);
+    if (!text) return null;
+    return { kind: message.interactive.type || 'interactive', text, payload: cleanShort(reply?.id), context_message_id: contextId };
+  }
+  return null;
+}
+
 function normalizeWebhookEvents(payload) {
   const records = [];
   const entries = Array.isArray(payload.entry) ? payload.entry : [];
@@ -151,7 +173,12 @@ function normalizeWebhookEvents(payload) {
           content: getMessageContent(message),
           meta_timestamp: parseUnixTimestamp(message.timestamp),
           message_state: null,
-          payload: createSafePayload(payload),
+          payload: (() => {
+            const buttonAction = getButtonAction(message);
+            return buttonAction
+              ? { ...createSafePayload(payload), button_action: buttonAction }
+              : createSafePayload(payload);
+          })(),
         });
       }
 
@@ -372,7 +399,50 @@ export function createWhatsAppWebhookHandler(options = {}) {
         messageType: record.message_type,
         classification,
       });
-      if (classification !== 'supported_text') continue;
+      if (classification !== 'supported_text') {
+        // Registro de botones de plantilla: queda en el historial del panel,
+        // sin respuesta automática del agente.
+        const buttonAction = record.payload?.button_action;
+        if (buttonAction && record.sender_number) {
+          try {
+            const supabase = getSupabaseClient();
+            let { data: conv } = await supabase
+              .from('whatsapp_conversations')
+              .select('id')
+              .eq('whatsapp_number', record.sender_number)
+              .maybeSingle();
+            if (!conv) {
+              const inserted = await supabase
+                .from('whatsapp_conversations')
+                .insert({ whatsapp_number: record.sender_number, display_name: record.sender_name || null })
+                .select('id')
+                .single();
+              conv = inserted.data;
+            }
+            if (conv?.id) {
+              await supabase.from('whatsapp_messages').insert({
+                conversation_id: conv.id,
+                meta_message_id: record.message_id,
+                direction: 'inbound',
+                role: 'user',
+                content: `↩ ${buttonAction.text}`,
+                message_type: 'button',
+                delivery_state: 'completed',
+              });
+              await supabase
+                .from('whatsapp_conversations')
+                .update({ updated_at: new Date().toISOString() })
+                .eq('id', conv.id);
+            }
+            logEvent('button_action_registered', correlationId, { text: buttonAction.text });
+          } catch (error) {
+            logEvent('button_action_register_failed', correlationId, {
+              code: safeErrorCode(error, 'BUTTON_REGISTER_FAILED'),
+            }, 'error');
+          }
+        }
+        continue;
+      }
       try {
         const result = await processAssistantMessage({
           env,
