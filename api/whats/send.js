@@ -35,7 +35,7 @@ export default async function handler(req, res) {
     await supabase.from('whatsapp_messages').insert({ conversation_id: conversationId, direction: 'outbound', role: 'assistant', content: text, message_type: 'text', delivery_state: 'send_rejected' });
     return res.status(502).json({ ok: false, error: 'WhatsApp rechazó el envío.', detail: graphData?.error?.message || '' });
   }
-  const { data: row } = await supabase.from('whatsapp_messages').insert({ conversation_id: conversationId, direction: 'outbound', role: 'assistant', content: text, message_type: 'text', delivery_state: 'sent' }).select('id, conversation_id, direction, role, content, message_type, delivery_state, created_at').single();
+  const { data: row } = await supabase.from('whatsapp_messages').insert({ conversation_id: conversationId, meta_message_id: graphData?.messages?.[0]?.id || null, direction: 'outbound', role: 'assistant', content: text, message_type: 'text', delivery_state: 'sent' }).select('id, conversation_id, direction, role, content, message_type, delivery_state, created_at').single();
   await supabase.from('whatsapp_conversations').update({ updated_at: new Date().toISOString() }).eq('id', conversationId);
   return res.status(200).json({ ok: true, message: row || null, wamid: graphData?.messages?.[0]?.id || null });
 }
